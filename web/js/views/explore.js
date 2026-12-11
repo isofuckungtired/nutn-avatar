@@ -1,14 +1,45 @@
-import { esc, openSheet } from '../ui.js';
-import { noteCardHTML } from '../note-card.js';
-import { getState, visibleNotes } from '../store.js';
-import { distanceUnits, renderMapSVG } from '../map.js';
+import {
+  CATEGORIES,
+  INTERESTS,
+  SPONSORS,
+  SPOTS,
+  SPOT_STATUS,
+  TRENDING,
+  categoryOf,
+  statusOf,
+} from '../data.js';
+import { noteCardHTML, displayAuthor } from '../note-card.js';
+import { distanceMeters, distanceUnits, renderMapSVG } from '../map.js';
+import {
+  checkIn,
+  events,
+  getCheckin,
+  getState,
+  isGoing,
+  levelInfo,
+  markNotificationsRead,
+  missionList,
+  notifications,
+  streakCount,
+  toggleEventRsvp,
+  unreadCount,
+  visibleNotes,
+} from '../store.js';
+import { copyText, esc, openSheet, refresh, timeAgo, toast } from '../ui.js';
 
-const FILTERS = [
+const SORTS = [
   { id: 'near', label: '附近' },
   { id: 'new', label: '最新' },
   { id: 'hot', label: '熱門' },
   { id: 'mine', label: '我的' },
 ];
+
+const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
+
+const fmtEventTime = (iso) => {
+  const d = new Date(iso);
+  return `${d.getMonth() + 1}/${d.getDate()}（${WEEK[d.getDay()]}）${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
 
 function clusterNotes(notes) {
   const clusters = [];
@@ -28,20 +59,194 @@ function clusterNotes(notes) {
   return clusters;
 }
 
+function topCrowd(spotId) {
+  const counts = getState().checkins?.[spotId]?.counts || {};
+  return SPOT_STATUS
+    .map((status) => ({ ...status, count: counts[status.id] || 0 }))
+    .sort((a, b) => b.count - a.count)[0];
+}
+
+function notifSheet() {
+  const list = notifications();
+  openSheet({
+    title: '校園通知',
+    content: list.length
+      ? `<div class="notif-list">${list.map((n) => `<div class="notif ${n.read ? '' : 'unread'}">
+          <span class="notif-emoji">${n.emoji}</span>
+          <div class="grow">
+            <b>${esc(n.title)}</b>
+            <p>${esc(n.body)}</p>
+            <span class="small faint">${timeAgo(n.createdAt)}</span>
+          </div>
+        </div>`).join('')}</div>`
+      : '<div class="empty"><strong>目前沒有通知</strong>去探索頁看看校園正在發生什麼。</div>',
+  });
+}
+
+function spotSheet(spotId) {
+  const spot = SPOTS.find((s) => s.id === spotId);
+  if (!spot) return;
+  const data = getState().checkins?.[spot.id] || { counts: {} };
+  const counts = SPOT_STATUS.map((status) => ({ ...status, count: data.counts?.[status.id] || 0 }));
+  const total = Math.max(1, counts.reduce((sum, s) => sum + s.count, 0));
+  const mine = getCheckin().spots[spot.id];
+
+  openSheet({
+    title: `${spot.emoji} ${spot.name} · 即時人流`,
+    content: `<div class="spot-sheet">
+      <p class="small muted" style="margin:-4px 0 10px">同學們最後一次回報的現場狀況，簽到可獲得 5 XP。</p>
+      <div class="crowd-bars">
+        ${counts.map((s) => `<div class="crowd-row">
+          <span class="crowd-label">${s.emoji} ${s.label}</span>
+          <span class="crowd-track"><i class="${s.id}" style="width:${Math.round((s.count / total) * 100)}%"></i></span>
+          <b>${s.count}</b>
+        </div>`).join('')}
+      </div>
+      <div class="status-grid">
+        ${SPOT_STATUS.map((s) => `<button class="status-btn ${s.id}" type="button" data-status="${s.id}" ${mine ? 'disabled' : ''}>
+          <span>${s.emoji}</span><b>${s.label}</b>
+        </button>`).join('')}
+      </div>
+      ${mine
+        ? `<p class="small faint center" style="margin:10px 0 0">你今天已在這裡簽到：${statusOf(mine.status).emoji} ${statusOf(mine.status).label}</p>`
+        : '<p class="small faint center" style="margin:10px 0 0">選擇現場狀況即完成簽到</p>'}
+    </div>`,
+    onMount(body, close) {
+      body.querySelectorAll('[data-status]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const result = checkIn(spot.id, btn.dataset.status);
+          if (!result.ok) { toast(result.reason, 'warn'); return; }
+          toast(`簽到成功 +5 XP · 連續活躍 ${result.streak} 天`, 'ok', 2800);
+          close();
+          refresh();
+        });
+      });
+    },
+  });
+}
+
+function sponsorSheet(sponsorId) {
+  const sponsor = SPONSORS.find((s) => s.id === sponsorId);
+  if (!sponsor) return;
+  const code = `NUTN-${sponsor.id.toUpperCase()}`;
+  openSheet({
+    title: `${sponsor.emoji} ${sponsor.name}`,
+    content: `<div class="sponsor-sheet">
+      <p class="small muted" style="margin:-4px 0 12px">${esc(sponsor.tagline)}</p>
+      <div class="coupon-card" style="--sp:${sponsor.color}">
+        <span class="badge warn">校園限定優惠</span>
+        <b>${esc(sponsor.offer)}</b>
+        <span class="coupon-code">${code}</span>
+      </div>
+      <div class="sponsor-facts">
+        <span>📍 ${esc(sponsor.address)}</span>
+        <span>⭐ ${sponsor.stats.rating}</span>
+        <span>🎟 已領 ${sponsor.stats.coupons} 次</span>
+      </div>
+      <button class="btn primary block" id="copy-coupon" type="button">複製優惠碼</button>
+      <p class="small faint center" style="margin:10px 0 0">示範合作商家與優惠，非真實交易。</p>
+    </div>`,
+    onMount(body) {
+      body.querySelector('#copy-coupon').onclick = async () => {
+        const ok = await copyText(code);
+        toast(ok ? '已複製優惠碼' : `優惠碼：${code}`, ok ? 'ok' : 'info', 2600);
+      };
+    },
+  });
+}
+
+function eventSheet(eventId) {
+  const ev = events().find((e) => e.id === eventId);
+  if (!ev) return;
+  const going = isGoing(ev.id);
+  openSheet({
+    title: `${ev.emoji} ${ev.title}`,
+    content: `<div class="event-sheet">
+      <div class="event-facts">
+        <span>🕒 ${fmtEventTime(ev.startAt)}</span>
+        <span>📍 ${esc(ev.place)}</span>
+        <span>🎪 ${esc(ev.host)}</span>
+      </div>
+      <p class="small muted">${esc(ev.description)}</p>
+      <div class="event-capacity">
+        <div class="row"><span class="small faint grow">已報名 ${ev.going} / ${ev.capacity} 人</span><b>${Math.round((ev.going / ev.capacity) * 100)}%</b></div>
+        <span class="progress"><i style="width:${Math.min(100, Math.round((ev.going / ev.capacity) * 100))}%"></i></span>
+      </div>
+      <button class="btn ${going ? 'ghost' : 'primary'} block" id="sheet-rsvp" type="button">${going ? '取消報名' : '我要報名'}</button>
+    </div>`,
+    onMount(body, close) {
+      body.querySelector('#sheet-rsvp').onclick = () => {
+        const nowGoing = toggleEventRsvp(ev.id);
+        toast(nowGoing ? '已報名，活動前會提醒你' : '已取消報名', nowGoing ? 'ok' : 'info');
+        close();
+        refresh();
+      };
+    },
+  });
+}
+
 export function renderExplore(root) {
   const state = getState();
   const user = state.user;
   const home = user.home;
   const notes = visibleNotes();
+  const publicNotes = notes.filter((n) => n.status === 'approved');
   const clusters = clusterNotes(notes);
-  let filter = 'near';
+  const checkin = getCheckin();
+  const unread = unreadCount();
+  const missions = missionList();
+  const level = levelInfo();
+  const upcoming = events();
+  const activeNow = Math.round(
+    Object.values(state.checkins || {}).reduce((sum, spot) => (
+      sum + Object.values(spot.counts || {}).reduce((a, b) => a + b, 0)
+    ), 0) / 2,
+  );
+  const dayAgo = Date.now() - 24 * 3600 * 1000;
+  const freshCount = publicNotes.filter((n) => new Date(n.createdAt).getTime() >= dayAgo).length;
+  const interestLabels = (user.interests || [])
+    .map((id) => (INTERESTS.find((c) => c.id === id) || {}).label)
+    .filter(Boolean);
+  const streak = streakCount();
+
+  let sort = 'near';
+  let category = 'all';
+  let searchTerm = '';
 
   const sortedNotes = () => {
-    const list = notes.slice();
-    if (filter === 'mine') return list.filter((n) => n.author.id === user.id);
-    if (filter === 'new') return list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-    if (filter === 'hot') return list.sort((a, b) => (b.likedBy.length * 2 + b.replies.length) - (a.likedBy.length * 2 + a.replies.length));
+    let list = notes.slice();
+    if (category !== 'all') list = list.filter((n) => n.category === category);
+    if (sort === 'mine') list = list.filter((n) => n.author.id === user.id);
+    if (searchTerm) {
+      const q = searchTerm.toLowerCase();
+      list = list.filter((n) => {
+        const haystack = [
+          n.text,
+          n.place,
+          displayAuthor(n).nickname,
+          categoryOf(n.category).label,
+          ...(n.tags || []),
+        ].join(' ').toLowerCase();
+        return haystack.includes(q);
+      });
+    }
+    if (sort === 'new') return list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    if (sort === 'hot') return list.sort((a, b) => (b.likedBy.length * 2 + b.replies.length) - (a.likedBy.length * 2 + a.replies.length));
     return list.sort((a, b) => distanceUnits(home, a) - distanceUnits(home, b));
+  };
+
+  const checkinCard = (spot) => {
+    const crowd = topCrowd(spot.id);
+    const data = state.checkins?.[spot.id] || { counts: {} };
+    const total = Object.values(data.counts || {}).reduce((a, b) => a + b, 0);
+    const mine = checkin.spots[spot.id];
+    return `<button class="checkin-card" type="button" data-spot="${spot.id}">
+      <span class="checkin-emoji">${spot.emoji}</span>
+      <span class="checkin-name">${spot.name}</span>
+      <span class="checkin-status ${crowd.id}">${crowd.emoji} ${crowd.label}</span>
+      <span class="checkin-count">${total} 則回報</span>
+      ${mine ? '<span class="checkin-done">✓ 已簽到</span>' : ''}
+    </button>`;
   };
 
   root.innerHTML = `<section class="view">
@@ -49,12 +254,35 @@ export function renderExplore(root) {
       <div>
         <div class="eyebrow">國立臺南大學 · 府城校區</div>
         <h1 class="title">南大<span class="accent">分身</span></h1>
-        <p class="subtitle">${notes.length} 則校園留言正在這裡發生</p>
+        <p class="subtitle">${publicNotes.length} 則校園留言 · 今天有 ${freshCount} 則新動態</p>
       </div>
-      <button class="icon-btn" id="game-btn" type="button" title="塗鴉躲貓貓" aria-label="塗鴉躲貓貓">🎨</button>
+      <div class="row" style="gap:8px">
+        <button class="icon-btn" id="notif-btn" type="button" aria-label="通知">🔔${unread ? `<span class="dot-badge" id="notif-dot">${unread}</span>` : ''}</button>
+        <button class="icon-btn" id="game-btn" type="button" title="塗鴉躲貓貓" aria-label="塗鴉躲貓貓">🎨</button>
+      </div>
     </header>
 
-    <div class="map-card">
+    <div class="pulse-bar">
+      <span class="pulse-live"><i class="live-dot"></i> 校園即時</span>
+      <span class="pulse-stats">
+        <span><b>${activeNow}</b> 人活躍</span>
+        <span><b>${freshCount}</b> 則新留言</span>
+        <span><b>${upcoming.length}</b> 場活動</span>
+      </span>
+    </div>
+    ${interestLabels.length ? `<p class="small faint" style="margin:7px 2px 0">依你的興趣：${interestLabels.slice(0, 3).map((label) => `#${esc(label)}`).join(' ')}</p>` : ''}
+
+    <div class="search-box">
+      <span class="search-ico">🔍</span>
+      <input class="search-input" id="search" type="search" placeholder="搜尋留言、地點、標籤…" autocomplete="off" />
+      <button class="search-clear" id="clear-search" type="button" aria-label="清除搜尋" hidden>✕</button>
+    </div>
+
+    <div class="chip-row mt-8" id="categories" role="group" aria-label="留言分類">
+      ${CATEGORIES.map((c) => `<button class="chip" type="button" data-cat="${c.id}" aria-pressed="${c.id === category}">${c.emoji} ${c.label}</button>`).join('')}
+    </div>
+
+    <div class="map-card mt-12">
       <div class="map-wrap" id="map-wrap">
         ${renderMapSVG()}
         <div class="pin-layer" id="pin-layer">
@@ -79,14 +307,62 @@ export function renderExplore(root) {
       </div>
     </div>
 
+    <div class="section-head"><h2>校園即時簽到</h2><span class="hint">告訴大家現場人多不多</span></div>
+    <div class="checkin-strip" id="checkin-strip">
+      ${SPOTS.map(checkinCard).join('')}
+    </div>
+
+    <button class="mission-teaser" id="mission-teaser" type="button">
+      <span class="level-ring">Lv.${level.level}</span>
+      <span class="grow">
+        <b>${esc(level.title)} · 今日任務 ${missions.filter((m) => m.done).length}/${missions.length}</b>
+        <span class="xp-line"><span class="progress"><i style="width:${Math.round(level.progress * 100)}%"></i></span><span>${level.into}/${level.need} XP</span></span>
+        <span class="small faint">🔥 連續活躍 ${streak} 天 · 點我看任務與排行榜</span>
+      </span>
+      <span class="arrow">›</span>
+    </button>
+
     <div class="section-head">
       <h2>探索留言</h2>
-      <span class="hint">走近即可在 AR 中看見</span>
+      <span class="hint" id="note-count">${notes.length} 則 · 走近即可在 AR 看見</span>
     </div>
-    <div class="chip-row" id="filters" role="group" aria-label="留言排序">
-      ${FILTERS.map((f) => `<button class="chip" type="button" data-filter="${f.id}" aria-pressed="${f.id === filter}">${f.label}</button>`).join('')}
+    <div class="chip-row" id="sorts" role="group" aria-label="留言排序">
+      ${SORTS.map((s) => `<button class="chip" type="button" data-sort="${s.id}" aria-pressed="${s.id === sort}">${s.label}</button>`).join('')}
     </div>
     <div class="note-list mt-12" id="note-list"></div>
+
+    <div class="section-head"><h2>熱門話題</h2><span class="hint">點一下快速搜尋</span></div>
+    <div class="chip-row" id="trending">
+      ${TRENDING.map((tag) => `<button class="chip trend" type="button" data-trend="${esc(tag)}"># ${esc(tag)}</button>`).join('')}
+    </div>
+
+    <div class="section-head"><h2>校園活動</h2><span class="hint">報名後活動前提醒</span></div>
+    <div class="event-list" id="events">
+      ${upcoming.slice(0, 3).map((ev) => {
+        const going = isGoing(ev.id);
+        const d = new Date(ev.startAt);
+        return `<div class="event-card" data-event="${ev.id}">
+          <div class="event-date"><b>${d.getDate()}</b><span>${d.getMonth() + 1} 月</span></div>
+          <div class="grow">
+            <b class="event-title">${ev.emoji} ${esc(ev.title)}</b>
+            <span class="small faint">${esc(ev.host)} · ${esc(ev.place)} · ${fmtEventTime(ev.startAt)}</span>
+            <span class="event-going">${ev.going} 人已報名${ev.going >= ev.capacity ? ' · 已額滿' : ''}</span>
+          </div>
+          <button class="btn small ${going ? 'soft' : 'ghost'}" type="button" data-rsvp="${ev.id}">${going ? '已報名' : '報名'}</button>
+        </div>`;
+      }).join('')}
+    </div>
+
+    <div class="section-head"><h2>校園合作夥伴</h2><span class="hint">出示 App 享優惠</span></div>
+    <div class="sponsor-strip" id="sponsors">
+      ${SPONSORS.map((sp) => `<button class="sponsor-card" type="button" data-sponsor="${sp.id}" style="--sp:${sp.color}">
+        <span class="sponsor-emoji">${sp.emoji}</span>
+        <b>${esc(sp.name)}</b>
+        <span class="sponsor-offer">${esc(sp.offer)}</span>
+        <span class="sponsor-meta">⭐ ${sp.stats.rating} · 🎟 ${sp.stats.coupons}</span>
+      </button>`).join('')}
+    </div>
+    <a class="partner-cta" href="#/partners">想讓你的品牌出現在這裡？看合作方案 <span>→</span></a>
 
     <div class="section-head"><h2>期間限定</h2><span class="hint">規劃中的小遊戲</span></div>
     <button class="card" id="game-banner" type="button" style="display:flex;align-items:center;gap:12px;padding:14px;width:100%;text-align:left;border-color:rgba(251,146,60,.3);background:linear-gradient(120deg,rgba(251,146,60,.14),transparent 65%),var(--surface)">
@@ -100,31 +376,66 @@ export function renderExplore(root) {
   </section>`;
 
   const listEl = root.querySelector('#note-list');
+  const countEl = root.querySelector('#note-count');
+  const clearBtn = root.querySelector('#clear-search');
+  const searchInput = root.querySelector('#search');
 
   const paintList = () => {
     const list = sortedNotes();
     listEl.innerHTML = list.length
-      ? list.map((n) => noteCardHTML(n)).join('')
-      : `<div class="empty"><strong>這裡還很安靜</strong>成為第一個留下分身的人吧。</div>`;
+      ? list.map((n) => noteCardHTML(n, { distance: distanceMeters(home, n) })).join('')
+      : `<div class="empty"><strong>${searchTerm || category !== 'all' ? '沒有符合條件的留言' : '這裡還很安靜'}</strong>${searchTerm ? '換個關鍵字，或清除搜尋看看全部留言。' : '成為第一個留下分身的人吧。'}</div>`;
     listEl.querySelectorAll('[data-note]').forEach((el) => {
       el.addEventListener('click', () => { location.hash = `#/note/${el.dataset.note}`; });
     });
+    countEl.textContent = `${list.length} 則 · ${searchTerm ? `搜尋「${searchTerm}」` : '走近即可在 AR 看見'}`;
+    clearBtn.hidden = !searchTerm;
   };
   paintList();
 
-  root.querySelector('#filters').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-filter]');
-    if (!btn) return;
-    filter = btn.dataset.filter;
-    root.querySelectorAll('[data-filter]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+  searchInput.addEventListener('input', () => {
+    searchTerm = searchInput.value.trim();
     paintList();
+  });
+  clearBtn.addEventListener('click', () => {
+    searchTerm = '';
+    searchInput.value = '';
+    paintList();
+    searchInput.focus();
+  });
+
+  root.querySelector('#categories').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-cat]');
+    if (!btn) return;
+    category = btn.dataset.cat;
+    root.querySelectorAll('[data-cat]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+    paintList();
+  });
+
+  root.querySelector('#sorts').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-sort]');
+    if (!btn) return;
+    sort = btn.dataset.sort;
+    root.querySelectorAll('[data-sort]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+    paintList();
+  });
+
+  root.querySelector('#trending').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-trend]');
+    if (!btn) return;
+    searchTerm = btn.dataset.trend;
+    searchInput.value = searchTerm;
+    category = 'all';
+    root.querySelectorAll('[data-cat]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.cat === 'all')));
+    paintList();
+    listEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
 
   root.querySelector('#pin-layer').addEventListener('click', (e) => {
     const pin = e.target.closest('[data-cluster]');
     if (!pin) return;
     const cluster = clusters[Number(pin.dataset.cluster)];
-    const content = `<div class="note-list">${cluster.notes.map((n) => noteCardHTML(n)).join('')}</div>`;
+    const content = `<div class="note-list">${cluster.notes.map((n) => noteCardHTML(n, { distance: distanceMeters(home, n) })).join('')}</div>`;
     openSheet({
       title: `📍 ${esc(cluster.notes[0].place)} · ${cluster.notes.length} 則留言`,
       content,
@@ -139,6 +450,36 @@ export function renderExplore(root) {
     });
   });
 
+  root.querySelector('#checkin-strip').addEventListener('click', (e) => {
+    const card = e.target.closest('[data-spot]');
+    if (card) spotSheet(card.dataset.spot);
+  });
+
+  root.querySelector('#sponsors').addEventListener('click', (e) => {
+    const card = e.target.closest('[data-sponsor]');
+    if (card) sponsorSheet(card.dataset.sponsor);
+  });
+
+  root.querySelector('#events').addEventListener('click', (e) => {
+    const rsvp = e.target.closest('[data-rsvp]');
+    if (rsvp) {
+      e.stopPropagation();
+      const going = toggleEventRsvp(rsvp.dataset.rsvp);
+      toast(going ? '已報名，活動前會提醒你' : '已取消報名', going ? 'ok' : 'info');
+      refresh();
+      return;
+    }
+    const card = e.target.closest('[data-event]');
+    if (card) eventSheet(card.dataset.event);
+  });
+
+  root.querySelector('#notif-btn').addEventListener('click', () => {
+    notifSheet();
+    markNotificationsRead();
+    root.querySelector('#notif-dot')?.remove();
+  });
+
+  root.querySelector('#mission-teaser').addEventListener('click', () => { location.hash = '#/missions'; });
   root.querySelector('#game-btn').addEventListener('click', () => { location.hash = '#/game'; });
   root.querySelector('#game-banner').addEventListener('click', () => { location.hash = '#/game'; });
 }

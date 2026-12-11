@@ -1,3 +1,7 @@
+import { REPORT_REASONS, categoryOf } from '../data.js';
+import { displayAuthor, noteCardHTML } from '../note-card.js';
+import { distanceMeters, distanceUnits } from '../map.js';
+import { openShareCard } from '../share-card.js';
 import {
   addReply,
   approveNote,
@@ -5,9 +9,13 @@ import {
   getNote,
   getState,
   isLiked,
+  isSaved,
+  reportNote,
   toggleLike,
+  toggleSave,
+  visibleNotes,
 } from '../store.js';
-import { avatarHTML, askConfirm, copyText, esc, refresh, timeAgo, toast } from '../ui.js';
+import { askConfirm, avatarHTML, esc, openSheet, refresh, timeAgo, toast } from '../ui.js';
 
 export function renderNote(root, id) {
   const state = getState();
@@ -28,13 +36,22 @@ export function renderNote(root, id) {
   }
 
   const liked = isLiked(note);
+  const saved = isSaved(note);
   const mine = note.author.id === user.id;
   const pending = note.status !== 'approved';
+  const author = displayAuthor(note);
+  const category = categoryOf(note.category);
+  const tags = Array.isArray(note.tags) ? note.tags : [];
+
+  const nearby = visibleNotes()
+    .filter((n) => n.id !== note.id && n.status === 'approved' && distanceUnits(note, n) < 11)
+    .sort((a, b) => distanceUnits(note, a) - distanceUnits(note, b))
+    .slice(0, 3);
 
   root.innerHTML = `<section class="view">
     <header class="appbar">
       <div>
-        <div class="eyebrow">留言詳情</div>
+        <div class="eyebrow">${category.emoji} ${esc(category.label)} · 留言詳情</div>
         <h1 class="title">${esc(note.place)}</h1>
       </div>
       <button class="icon-btn" id="back" type="button" aria-label="返回">←</button>
@@ -42,30 +59,46 @@ export function renderNote(root, id) {
 
     ${pending ? `<div class="zone-info bad" style="margin-bottom:12px;align-items:center">
       <span class="ico">🕓</span>
-      <span class="grow"><b>審核中</b>：目前只有你看得到這則留言。</span>
+      <span class="grow"><b>審核中</b>：目前只有你看得到這則留言。通過後會出現在地圖與 AR。</span>
       ${mine ? '<button class="btn small soft" id="approve" type="button">模擬審核通過</button>' : ''}
     </div>` : ''}
 
     <article class="card detail-card">
       <div class="note-head">
-        ${avatarHTML(note.author.avatar, 46)}
+        ${avatarHTML(author.avatar, 46)}
         <div class="note-who">
-          <div class="note-name">${esc(note.author.nickname)} ${mine ? '<span class="badge brand">你</span>' : ''}</div>
+          <div class="note-name">${esc(author.nickname)}
+            ${mine ? `<span class="badge brand">你${note.anonymous ? ' · 匿名' : ''}</span>` : ''}
+            ${note.anonymous ? '<span class="badge">匿名發布</span>' : ''}
+          </div>
           <div class="note-time">${timeAgo(note.createdAt)} · 📍 ${esc(note.place)}</div>
         </div>
         <span class="badge ${pending ? 'warn' : 'ok'}">${pending ? '審核中' : '已發布'}</span>
       </div>
 
+      <div class="tag-row">
+        <span class="badge brand">${category.emoji} ${esc(category.label)}</span>
+        ${tags.map((tag) => `<span class="tag">#${esc(tag)}</span>`).join('')}
+      </div>
+
       <p class="detail-quote">${esc(note.text)}</p>
 
-      <div class="row" style="gap:8px">
+      <div class="detail-actions">
         <button class="btn small ${liked ? 'soft' : 'ghost'}" id="like" type="button" aria-pressed="${liked}">
           ${liked ? '♥' : '♡'} ${note.likedBy.length} 個讚
         </button>
-        <button class="btn small ghost" id="focus-reply" type="button">💬 ${note.replies.length} 則回覆</button>
-        <button class="btn small ghost" id="share" type="button" aria-label="複製連結">↗</button>
+        <button class="btn small ${saved ? 'soft' : 'ghost'}" id="save" type="button" aria-pressed="${saved}">
+          ${saved ? '★ 已收藏' : '☆ 收藏'}
+        </button>
+        <button class="btn small ghost" id="share" type="button">↗ 分享卡</button>
+        <button class="btn small ghost" id="report" type="button">🚩 檢舉</button>
       </div>
     </article>
+
+    ${nearby.length ? `<div class="section-head"><h2>同地點的留言</h2><span class="hint">順路看看吧</span></div>
+      <div class="note-list" id="nearby-list">
+        ${nearby.map((n) => noteCardHTML(n, { distance: distanceMeters(note, n) })).join('')}
+      </div>` : ''}
 
     <div class="section-head"><h2>回覆</h2><span class="hint">保持在友善的校園氛圍</span></div>
     <div class="reply-list" id="replies"></div>
@@ -75,7 +108,10 @@ export function renderNote(root, id) {
       <button class="btn primary" type="submit">送出</button>
     </form>
 
-    ${mine ? `<div class="center mt-16"><button class="btn small danger" id="delete" type="button">刪除這則留言</button></div>` : ''}
+    <div class="row mt-16" style="justify-content:center;gap:8px">
+      <button class="btn small ghost" id="focus-reply" type="button">💬 回覆這則留言</button>
+      ${mine ? '<button class="btn small danger" id="delete" type="button">刪除</button>' : ''}
+    </div>
     <p class="small faint center mt-16">留言座標採用抽象示意圖，實際版本會對應 ARCore Geospatial 錨點。</p>
   </section>`;
 
@@ -93,6 +129,10 @@ export function renderNote(root, id) {
   };
   paintReplies();
 
+  root.querySelector('#nearby-list')?.querySelectorAll('[data-note]').forEach((el) => {
+    el.addEventListener('click', () => { location.hash = `#/note/${el.dataset.note}`; });
+  });
+
   root.querySelector('#back').onclick = () => {
     if (history.length > 1) history.back();
     else location.hash = '#/explore';
@@ -104,15 +144,37 @@ export function renderNote(root, id) {
     refresh();
   };
 
+  root.querySelector('#save').onclick = () => {
+    const nowSaved = toggleSave(note);
+    toast(nowSaved ? '已收藏，可在「我的」查看' : '已取消收藏', nowSaved ? 'ok' : 'info');
+    refresh();
+  };
+
+  root.querySelector('#share').onclick = () => { openShareCard(note); };
+
+  root.querySelector('#report').onclick = () => {
+    openSheet({
+      title: '檢舉這則留言',
+      content: `<p class="small muted" style="margin:-4px 0 12px">請選擇原因。示範版會記錄檢舉，實際版本由管理員審核。</p>
+        <div class="report-list">
+          ${REPORT_REASONS.map((reason) => `<button class="report-item" type="button" data-reason="${esc(reason)}"><span>🚩</span>${esc(reason)}<span class="arrow">›</span></button>`).join('')}
+        </div>`,
+      onMount(body, close) {
+        body.querySelectorAll('[data-reason]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const result = reportNote(note.id, btn.dataset.reason);
+            if (!result.ok) { toast(result.reason, 'warn'); close(); return; }
+            toast('已送出檢舉，謝謝你讓校園更好', 'ok');
+            close();
+          });
+        });
+      },
+    });
+  };
+
   root.querySelector('#focus-reply').onclick = () => {
     root.querySelector('#reply-input').focus();
     root.querySelector('#reply-input').scrollIntoView({ behavior: 'smooth', block: 'center' });
-  };
-
-  root.querySelector('#share').onclick = async () => {
-    const url = `${location.origin}${location.pathname}${location.search}#/note/${note.id}`;
-    const ok = await copyText(url);
-    toast(ok ? '已複製留言連結' : '複製失敗，請手動複製網址', ok ? 'ok' : 'warn');
   };
 
   root.querySelector('#reply-form').addEventListener('submit', (e) => {
@@ -122,7 +184,7 @@ export function renderNote(root, id) {
     if (!text) { input.focus(); return; }
     addReply(note.id, text);
     input.value = '';
-    toast('已送出回覆', 'ok', 1500);
+    toast('已送出回覆 · 任務進度 +1', 'ok', 1800);
     refresh();
   });
 

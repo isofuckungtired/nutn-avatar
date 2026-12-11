@@ -7,6 +7,8 @@ import { renderNote } from './views/note.js';
 import { renderAvatar } from './views/avatar.js';
 import { renderProfile } from './views/profile.js';
 import { renderGame } from './views/game.js';
+import { renderMissions } from './views/missions.js';
+import { renderPartners } from './views/partners.js';
 
 const app = document.getElementById('app');
 const tabbar = document.getElementById('tabbar');
@@ -17,6 +19,8 @@ const TAB_OF_ROUTE = {
   compose: 'compose',
   avatar: 'avatar',
   profile: 'profile',
+  missions: 'profile',
+  partners: 'explore',
   game: 'explore',
   note: 'explore',
 };
@@ -75,6 +79,12 @@ function render({ scroll = false } = {}) {
       break;
     case 'profile':
       result = renderProfile(app);
+      break;
+    case 'missions':
+      result = renderMissions(app);
+      break;
+    case 'partners':
+      result = renderPartners(app);
       break;
     case 'game':
       result = renderGame(app);
