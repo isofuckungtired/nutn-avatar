@@ -38,7 +38,8 @@ export function renderNote(root, id) {
   const liked = isLiked(note);
   const saved = isSaved(note);
   const mine = note.author.id === user.id;
-  const pending = note.status !== 'approved';
+  const rejected = note.status === 'rejected';
+  const pending = note.status === 'pending';
   const author = displayAuthor(note);
   const category = categoryOf(note.category);
   const tags = Array.isArray(note.tags) ? note.tags : [];
@@ -57,13 +58,19 @@ export function renderNote(root, id) {
       <button class="icon-btn" id="back" type="button" aria-label="返回">←</button>
     </header>
 
-    ${pending ? `<div class="zone-info bad" style="margin-bottom:12px;align-items:center">
+    ${rejected ? `<div class="zone-info bad" style="margin-bottom:12px;align-items:center">
+      <span class="ico">🚫</span>
+      <span class="grow"><b>未通過審核</b>：這則留言不會公開，只有你看得到。你可以刪除後重新編輯再送出。</span>
+      ${mine ? '<button class="btn small soft" id="approve" type="button">模擬恢復上架</button>' : ''}
+    </div>` : ''}
+
+    ${pending ? `<div class="zone-info warn" style="margin-bottom:12px;align-items:center">
       <span class="ico">🕓</span>
       <span class="grow"><b>審核中</b>：目前只有你看得到這則留言。通過後會出現在地圖與 AR。</span>
       ${mine ? '<button class="btn small soft" id="approve" type="button">模擬審核通過</button>' : ''}
     </div>` : ''}
 
-    <article class="card detail-card">
+    <article class="card detail-card ${rejected ? 'is-rejected' : ''}">
       <div class="note-head">
         ${avatarHTML(author.avatar, 46)}
         <div class="note-who">
@@ -73,7 +80,7 @@ export function renderNote(root, id) {
           </div>
           <div class="note-time">${timeAgo(note.createdAt)} · 📍 ${esc(note.place)}</div>
         </div>
-        <span class="badge ${pending ? 'warn' : 'ok'}">${pending ? '審核中' : '已發布'}</span>
+        <span class="badge ${rejected ? 'danger' : pending ? 'warn' : 'ok'}">${rejected ? '未通過' : pending ? '審核中' : '已發布'}</span>
       </div>
 
       <div class="tag-row">
@@ -192,7 +199,7 @@ export function renderNote(root, id) {
   if (approve) {
     approve.onclick = () => {
       approveNote(note.id);
-      toast('示範：已模擬 Cloud Functions 審核通過', 'ok');
+      toast('示範：已模擬審核通過', 'ok');
       refresh();
     };
   }

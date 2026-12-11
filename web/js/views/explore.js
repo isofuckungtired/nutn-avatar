@@ -12,6 +12,7 @@ import { noteCardHTML, displayAuthor } from '../note-card.js';
 import { distanceMeters, distanceUnits, renderMapSVG } from '../map.js';
 import {
   checkIn,
+  dailyPoll,
   events,
   getCheckin,
   getState,
@@ -24,7 +25,9 @@ import {
   toggleEventRsvp,
   unreadCount,
   visibleNotes,
+  votePoll,
 } from '../store.js';
+import { dismissInstall, installState, openInstallHelp, promptInstall } from '../pwa.js';
 import { copyText, esc, openSheet, refresh, timeAgo, toast } from '../ui.js';
 
 const SORTS = [
@@ -185,6 +188,49 @@ function eventSheet(eventId) {
   });
 }
 
+function pollBodyHTML(poll) {
+  return `<div class="poll-head">
+    <span class="poll-emoji">${poll.emoji}</span>
+    <div class="grow">
+      <span class="eyebrow">每日校園投票</span>
+      <b>${esc(poll.question)}</b>
+    </div>
+    <span class="badge ${poll.voted ? 'ok' : 'brand'}">${poll.voted ? '已投票' : `${poll.total} 票`}</span>
+  </div>
+  <div class="poll-options">
+    ${poll.options.map((option) => {
+      const mine = poll.choice === option.id;
+      if (poll.voted) {
+        return `<div class="poll-option voted ${mine ? 'mine' : ''}">
+          <span class="poll-option-top"><span>${option.emoji} ${esc(option.label)}</span><b>${option.pct}%</b></span>
+          <span class="poll-bar"><i style="width:${option.pct}%"></i></span>
+        </div>`;
+      }
+      return `<button class="poll-option" type="button" data-option="${esc(option.id)}">
+        <span>${option.emoji} ${esc(option.label)}</span>
+        <span class="poll-pick">投票</span>
+      </button>`;
+    }).join('')}
+  </div>
+  <p class="small faint poll-foot">${poll.voted
+    ? `今天已投票 · +3 XP · 共 ${poll.total} 票（示範數據）`
+    : '投下今天的一票，完成每日任務 +3 XP（示範數據）'}</p>`;
+}
+
+function installCardHTML() {
+  const install = installState();
+  if (!install.visible) return '';
+  return `<div class="install-card" id="install-card">
+    <span class="install-icon">📲</span>
+    <div class="grow">
+      <b>把南大分身加到主畫面</b>
+      <span class="small faint">像 App 一樣全螢幕開啟，離線也能看已快取情報。</span>
+    </div>
+    <button class="btn small primary" id="install-action" type="button">${install.canPrompt ? '安裝' : '怎麼裝？'}</button>
+    <button class="install-dismiss" id="install-dismiss" type="button" aria-label="不再顯示">✕</button>
+  </div>`;
+}
+
 export function renderExplore(root) {
   const state = getState();
   const user = state.user;
@@ -208,6 +254,7 @@ export function renderExplore(root) {
     .map((id) => (INTERESTS.find((c) => c.id === id) || {}).label)
     .filter(Boolean);
   const streak = streakCount();
+  const poll = dailyPoll();
 
   let sort = 'near';
   let category = 'all';
@@ -271,6 +318,9 @@ export function renderExplore(root) {
       </span>
     </div>
     ${interestLabels.length ? `<p class="small faint" style="margin:7px 2px 0">依你的興趣：${interestLabels.slice(0, 3).map((label) => `#${esc(label)}`).join(' ')}</p>` : ''}
+
+    <div class="card poll-card" id="poll-card">${pollBodyHTML(poll)}</div>
+    ${installCardHTML()}
 
     <div class="search-box">
       <span class="search-ico">🔍</span>
@@ -482,4 +532,35 @@ export function renderExplore(root) {
   root.querySelector('#mission-teaser').addEventListener('click', () => { location.hash = '#/missions'; });
   root.querySelector('#game-btn').addEventListener('click', () => { location.hash = '#/game'; });
   root.querySelector('#game-banner').addEventListener('click', () => { location.hash = '#/game'; });
+
+  root.querySelector('#poll-card').addEventListener('click', (event) => {
+    const btn = event.target.closest('[data-option]');
+    if (!btn) return;
+    const result = votePoll(btn.dataset.option);
+    const card = root.querySelector('#poll-card');
+    if (result.poll && card) card.innerHTML = pollBodyHTML(result.poll);
+    if (!result.ok) {
+      toast(result.reason, 'warn');
+      return;
+    }
+    toast('已投票 +3 XP', 'ok');
+  });
+
+  const installBtn = root.querySelector('#install-action');
+  if (installBtn) {
+    installBtn.addEventListener('click', async () => {
+      const result = await promptInstall();
+      if (result.ok) {
+        toast('正在安裝南大分身…', 'ok');
+        root.querySelector('#install-card')?.remove();
+        return;
+      }
+      if (result.ios || result.manual) openInstallHelp();
+      else toast(result.reason || '此瀏覽器暫不支援自動安裝', 'warn');
+    });
+    root.querySelector('#install-dismiss')?.addEventListener('click', () => {
+      dismissInstall();
+      root.querySelector('#install-card')?.remove();
+    });
+  }
 }

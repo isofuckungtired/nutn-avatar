@@ -37,6 +37,7 @@ export const MISSIONS = [
   { id: 'note', label: '發布 1 則校園留言', emoji: '✍️', target: 1, xp: 30 },
   { id: 'reply', label: '回覆 2 則留言', emoji: '💬', target: 2, xp: 20 },
   { id: 'checkin', label: '簽到 1 個校園地點', emoji: '📍', target: 1, xp: 15 },
+  { id: 'vote', label: '參與 1 次校園投票', emoji: '🗳️', target: 1, xp: 10 },
   { id: 'game', label: '玩 1 局塗鴉躲貓貓', emoji: '🎮', target: 1, xp: 10 },
 ];
 
@@ -94,6 +95,66 @@ export const REPORT_REASONS = [
   '與地點無關',
   '其他',
 ];
+
+/* 每日校園投票：依日期輪替，票數為示範種子資料 */
+export const POLLS = [
+  {
+    id: 'lunch', question: '今天午餐想在哪裡解決？', emoji: '🍜',
+    options: [
+      { id: 'cafeteria', label: '學餐', emoji: '🍛' },
+      { id: 'outside', label: '校外走走', emoji: '🚶' },
+      { id: 'store', label: '便利商店', emoji: '🏪' },
+      { id: 'skip', label: '還不餓', emoji: '😴' },
+    ],
+    seed: [46, 32, 17, 5],
+  },
+  {
+    id: 'study', question: '期末週你最常在哪裡唸書？', emoji: '📚',
+    options: [
+      { id: 'library', label: '圖書館', emoji: '📖' },
+      { id: 'dorm', label: '宿舍', emoji: '🛏️' },
+      { id: 'cafe', label: '咖啡廳', emoji: '☕' },
+      { id: 'classroom', label: '空教室', emoji: '🏫' },
+    ],
+    seed: [38, 27, 22, 13],
+  },
+  {
+    id: 'weekend', question: '這個週末最想參加哪種活動？', emoji: '🎪',
+    options: [
+      { id: 'music', label: '音樂表演', emoji: '🎸' },
+      { id: 'market', label: '市集', emoji: '🧺' },
+      { id: 'sport', label: '運動賽事', emoji: '🏀' },
+      { id: 'rest', label: '在家耍廢', emoji: '🛋️' },
+    ],
+    seed: [30, 25, 28, 17],
+  },
+  {
+    id: 'commute', question: '你平常怎麼到學校？', emoji: '🚌',
+    options: [
+      { id: 'scooter', label: '機車', emoji: '🛵' },
+      { id: 'walk', label: '走路', emoji: '🚶' },
+      { id: 'bike', label: '腳踏車', emoji: '🚲' },
+      { id: 'bus', label: '公車', emoji: '🚌' },
+    ],
+    seed: [41, 23, 19, 17],
+  },
+  {
+    id: 'night', question: '南大附近最強宵夜是？', emoji: '🌙',
+    options: [
+      { id: 'noodle', label: '滷味', emoji: '🍜' },
+      { id: 'fried', label: '鹽酥雞', emoji: '🍗' },
+      { id: 'toast', label: '吐司', emoji: '🍞' },
+      { id: 'drink', label: '手搖飲', emoji: '🧋' },
+    ],
+    seed: [35, 30, 20, 15],
+  },
+];
+
+export function pollOfDay(date = new Date()) {
+  const dayNumber = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
+  const poll = POLLS[((dayNumber % POLLS.length) + POLLS.length) % POLLS.length];
+  return { ...poll, dayNumber };
+}
 
 /* 合作商家（示範資料） */
 export const SPONSORS = [
@@ -186,5 +247,14 @@ export function seedNotifications() {
 }
 
 export function seedReports() {
-  return [];
+  return [
+    {
+      id: 'rp-seed-1',
+      noteId: 'seed-4',
+      by: 'u5',
+      reason: '與地點無關',
+      createdAt: new Date(Date.now() - 42 * 60000).toISOString(),
+      resolved: false,
+    },
+  ];
 }

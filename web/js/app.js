@@ -9,6 +9,11 @@ import { renderProfile } from './views/profile.js';
 import { renderGame } from './views/game.js';
 import { renderMissions } from './views/missions.js';
 import { renderPartners } from './views/partners.js';
+import { renderAdmin } from './views/admin.js';
+import { initPWA } from './pwa.js';
+import { initCelebrations } from './celebrate.js';
+import { closeAllSheets } from './ui.js';
+import { haptic } from './haptic.js';
 
 const app = document.getElementById('app');
 const tabbar = document.getElementById('tabbar');
@@ -20,6 +25,7 @@ const TAB_OF_ROUTE = {
   avatar: 'avatar',
   profile: 'profile',
   missions: 'profile',
+  admin: 'profile',
   partners: 'explore',
   game: 'explore',
   note: 'explore',
@@ -54,6 +60,7 @@ function render({ scroll = false } = {}) {
   const { route, id, raw } = parseRoute();
 
   if (!state.user) {
+    closeAllSheets();
     tabbar.hidden = true;
     renderOnboarding(app);
     lastPath = raw;
@@ -83,6 +90,9 @@ function render({ scroll = false } = {}) {
     case 'missions':
       result = renderMissions(app);
       break;
+    case 'admin':
+      result = renderAdmin(app);
+      break;
     case 'partners':
       result = renderPartners(app);
       break;
@@ -101,13 +111,24 @@ function render({ scroll = false } = {}) {
 }
 
 init();
+initCelebrations();
+initPWA();
 
 if (!location.hash) {
   history.replaceState(null, '', `${location.pathname}${location.search}#/explore`);
 }
 
-window.addEventListener('hashchange', () => render({ scroll: true }));
+window.addEventListener('hashchange', () => {
+  closeAllSheets();
+  render({ scroll: true });
+});
 window.addEventListener('app:refresh', () => render({ scroll: false }));
+
+/* 手機觸覺回饋：只在實際可點的元件上給極短震動。 */
+document.addEventListener('click', (event) => {
+  const target = event.target?.closest?.('button, a, [role="button"]');
+  if (target && !target.hasAttribute('disabled')) haptic(6);
+}, { passive: true });
 
 render();
 

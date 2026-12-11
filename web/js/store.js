@@ -8,14 +8,15 @@ import {
   MISSIONS,
   SEED_USERS,
   categoryOf,
+  pollOfDay,
   seedCheckins,
   seedEvents,
   seedNotifications,
   seedReports,
 } from './data.js';
 
-const STORAGE_KEY = 'nutn-avatar:web:v2';
-const LEGACY_KEY = 'nutn-avatar:web:v1';
+const STORAGE_KEY = 'nutn-avatar:web:v3';
+const LEGACY_KEYS = ['nutn-avatar:web:v2', 'nutn-avatar:web:v1'];
 
 const uid = (prefix = 'n') =>
   (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
@@ -103,6 +104,11 @@ function seedNotes() {
       likes: ['u4', 'u8'], replies: [],
       category: 'lost', tags: ['悠遊卡', '失物'],
     },
+    {
+      author: 'u6', text: '（示範待審核）明天下午的普通物理實驗課會照常嗎？', x: 50, y: 60, h: 0.8,
+      likes: [], replies: [], status: 'pending',
+      category: 'info', tags: ['待審核', '示範'],
+    },
   ];
 
   return made.map((n, index) => ({
@@ -115,7 +121,7 @@ function seedNotes() {
     createdAt: hoursAgo(n.h),
     likedBy: n.likes.slice(),
     replies: n.replies.map(([who, text, h]) => reply(who, text, h)),
-    status: 'approved',
+    status: n.status || 'approved',
     category: n.category || 'info',
     tags: n.tags || [],
     anonymous: false,
@@ -127,18 +133,25 @@ function freshMissions() {
   return { date: todayKey(), progress: {}, claimed: [] };
 }
 
+function freshPolls() {
+  return { date: todayKey(), choice: null };
+}
+
 function freshState() {
   return {
-    version: 2,
+    version: 3,
     user: null,
     notes: seedNotes(),
     gameBest: 0,
     missions: freshMissions(),
+    polls: freshPolls(),
     checkins: seedCheckins(),
     checkinLog: {},
     events: seedEvents().map((e) => ({ rsvpBy: [], ...e })),
     notifications: seedNotifications(),
     reports: seedReports(),
+    leads: [],
+    seenBadges: [],
   };
 }
 
@@ -183,18 +196,24 @@ function normalizeNote(note) {
 
 function hydrate(parsed) {
   state = {
-    version: 2,
+    version: 3,
     user: normalizeUser(parsed.user),
     notes: (Array.isArray(parsed.notes) ? parsed.notes : seedNotes()).map(normalizeNote),
     gameBest: Number(parsed.gameBest) || 0,
     missions: parsed.missions?.date ? parsed.missions : freshMissions(),
+    polls: parsed.polls?.date ? parsed.polls : freshPolls(),
     checkins: parsed.checkins && typeof parsed.checkins === 'object' ? parsed.checkins : seedCheckins(),
     checkinLog: parsed.checkinLog && typeof parsed.checkinLog === 'object' ? parsed.checkinLog : {},
     events: (Array.isArray(parsed.events) && parsed.events.length ? parsed.events : seedEvents())
       .map((e) => ({ rsvpBy: [], ...e })),
     notifications: Array.isArray(parsed.notifications) ? parsed.notifications : seedNotifications(),
     reports: Array.isArray(parsed.reports) ? parsed.reports : seedReports(),
+    leads: Array.isArray(parsed.leads) ? parsed.leads : [],
+    seenBadges: Array.isArray(parsed.seenBadges) ? parsed.seenBadges : null,
   };
+  if (!Array.isArray(state.seenBadges)) {
+    state.seenBadges = badgesForUser().filter((badge) => badge.unlocked).map((badge) => badge.id);
+  }
 }
 
 export function init() {
@@ -208,8 +227,9 @@ export function init() {
         return;
       }
     }
-    const legacy = localStorage.getItem(LEGACY_KEY);
-    if (legacy) {
+    for (const key of LEGACY_KEYS) {
+      const legacy = localStorage.getItem(key);
+      if (!legacy) continue;
       const parsed = JSON.parse(legacy);
       if (parsed && Array.isArray(parsed.notes)) {
         hydrate(parsed);
@@ -315,10 +335,36 @@ export function streakCount() {
 export function addXp(amount, reason = '') {
   const user = state.user;
   if (!user) return levelInfo(0);
+  const before = levelInfo(user.xp || 0).level;
   user.xp = Math.max(0, (user.xp || 0) + Math.max(0, Math.round(amount)));
   recordActiveDay();
   persist();
-  return { ...levelInfo(user.xp), reason };
+  const result = { ...levelInfo(user.xp), reason };
+  emitAchievements(before);
+  return result;
+}
+
+/* 偵測升級與新徽章，透過事件讓 UI 播放慶祝動畫 */
+function emitAchievements(previousLevel = null) {
+  if (!state.user) return { badges: [], levelUp: null };
+  if (!Array.isArray(state.seenBadges)) state.seenBadges = [];
+  const seen = new Set(state.seenBadges);
+  const unlocked = badgesForUser().filter((badge) => badge.unlocked);
+  const fresh = unlocked.filter((badge) => !seen.has(badge.id));
+  if (fresh.length) state.seenBadges = [...seen, ...fresh.map((badge) => badge.id)];
+  const info = levelInfo(state.user.xp || 0);
+  const levelUp = previousLevel != null && info.level > previousLevel
+    ? { level: info.level, title: info.title }
+    : null;
+  if (fresh.length || levelUp) {
+    persist();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('app:achievement', {
+        detail: { badges: fresh, levelUp },
+      }));
+    }
+  }
+  return { badges: fresh, levelUp };
 }
 
 /* ---------- 每日任務 ---------- */
@@ -379,6 +425,47 @@ export function claimAllMissions() {
   if (xp > 0) addXp(xp, '每日任務');
   else persist();
   return { count, xp };
+}
+
+/* ---------- 每日校園投票 ---------- */
+
+export function dailyPoll() {
+  const today = todayKey();
+  if (!state.polls || state.polls.date !== today) {
+    state.polls = freshPolls();
+    persist();
+  }
+  const poll = pollOfDay();
+  const choice = state.polls.choice || null;
+  const counts = poll.options.map((option, index) => ({
+    ...option,
+    count: (poll.seed[index] || 0) + (choice === option.id ? 1 : 0),
+  }));
+  const total = counts.reduce((sum, option) => sum + option.count, 0);
+  return {
+    id: poll.id,
+    question: poll.question,
+    emoji: poll.emoji,
+    options: counts.map((option) => ({
+      ...option,
+      pct: total ? Math.round((option.count / total) * 100) : 0,
+    })),
+    total,
+    choice,
+    voted: Boolean(choice),
+  };
+}
+
+export function votePoll(optionId) {
+  if (!state.user) return { ok: false, reason: '請先登入' };
+  const poll = dailyPoll();
+  if (poll.voted) return { ok: false, reason: '今天已經投過票了', already: true, poll };
+  if (!poll.options.some((option) => option.id === optionId)) return { ok: false, reason: '找不到這個選項' };
+  state.polls.choice = optionId;
+  persist();
+  bumpMission('vote');
+  addXp(3, '校園投票');
+  return { ok: true, poll: dailyPoll(), xp: 3 };
 }
 
 /* ---------- 校園簽到 ---------- */
@@ -469,6 +556,7 @@ export function addNote({ text, x, y, place, category = 'info', tags = [], anony
   state.notes.unshift(note);
   bumpMission('note');
   persist();
+  emitAchievements();
   return note;
 }
 
@@ -616,9 +704,104 @@ export function reportNote(noteId, reason) {
     by: user.id,
     reason: String(reason || '其他').slice(0, 80),
     createdAt: new Date().toISOString(),
+    resolved: false,
   });
   persist();
   return { ok: true };
+}
+
+/* ---------- 內容治理（示範後台） ---------- */
+
+export function pendingNotes() {
+  return state.notes.filter((note) => note.status === 'pending');
+}
+
+export function rejectedNotes() {
+  return state.notes.filter((note) => note.status === 'rejected');
+}
+
+export function reportsQueue() {
+  return (state.reports || [])
+    .filter((report) => !report.resolved)
+    .map((report) => ({ ...report, note: getNote(report.noteId) || null }));
+}
+
+export function resolveReport(id, action = 'dismissed') {
+  const report = (state.reports || []).find((item) => item.id === id);
+  if (!report) return false;
+  report.resolved = true;
+  report.action = action;
+  report.resolvedAt = new Date().toISOString();
+  persist();
+  return true;
+}
+
+export function rejectNote(id) {
+  const note = getNote(id);
+  if (!note) return false;
+  note.status = 'rejected';
+  (state.reports || []).forEach((report) => {
+    if (report.noteId === id && !report.resolved) {
+      report.resolved = true;
+      report.action = 'rejected';
+      report.resolvedAt = new Date().toISOString();
+    }
+  });
+  persist();
+  return true;
+}
+
+export function removeNote(id) {
+  const note = getNote(id);
+  if (!note) return false;
+  deleteNote(id);
+  (state.reports || []).forEach((report) => {
+    if (report.noteId === id && !report.resolved) {
+      report.resolved = true;
+      report.action = 'removed';
+      report.resolvedAt = new Date().toISOString();
+    }
+  });
+  persist();
+  return true;
+}
+
+export function adminStats() {
+  return {
+    pending: pendingNotes().length,
+    reports: reportsQueue().length,
+    rejected: rejectedNotes().length,
+    leads: (state.leads || []).length,
+    notes: state.notes.length,
+  };
+}
+
+/* ---------- 合作洽詢（示範） ---------- */
+
+export function addLead({ brand, contact, goal = '', packageId = '' }) {
+  const cleanBrand = String(brand || '').trim().slice(0, 60);
+  const cleanContact = String(contact || '').trim().slice(0, 80);
+  if (!cleanBrand || !cleanContact) return { ok: false, reason: '請填寫品牌與聯絡方式' };
+  const lead = {
+    id: uid('lead'),
+    brand: cleanBrand,
+    contact: cleanContact,
+    goal: String(goal || '').trim().slice(0, 200),
+    packageId,
+    createdAt: new Date().toISOString(),
+  };
+  state.leads.unshift(lead);
+  notify({
+    emoji: '🤝',
+    title: '新的合作洽詢（示範）',
+    body: `${cleanBrand} 對「${packageId || '校園合作'}」有興趣，資料已存在本機供展示。`,
+  });
+  persist();
+  return { ok: true, lead };
+}
+
+export function leads() {
+  return (state.leads || []).slice();
 }
 
 /* ---------- 排行與徽章 ---------- */

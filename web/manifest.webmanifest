@@ -3,17 +3,59 @@
   "short_name": "南大分身",
   "description": "國立臺南大學校園 AR 社交應用的網頁版示範。",
   "lang": "zh-Hant",
-  "start_url": "./",
+  "dir": "ltr",
+  "start_url": "./#/explore",
   "scope": "./",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
   "background_color": "#0b1020",
   "theme_color": "#0b1020",
+  "categories": ["social", "education", "lifestyle"],
   "icons": [
     {
       "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "探索校園",
+      "short_name": "探索",
+      "url": "./#/explore",
+      "description": "查看附近留言、每日投票與校園情報"
+    },
+    {
+      "name": "新增留言",
+      "short_name": "留言",
+      "url": "./#/compose",
+      "description": "在地圖上留下一則校園留言"
+    },
+    {
+      "name": "我的分身",
+      "short_name": "分身",
+      "url": "./#/avatar",
+      "description": "編輯你的 3D 風格分身"
     }
   ]
 }

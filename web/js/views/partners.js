@@ -1,4 +1,5 @@
 import { CONTACT_EMAIL, INTERESTS, PACKAGES, SPONSORS } from '../data.js';
+import { addLead } from '../store.js';
 import { copyText, esc, toast } from '../ui.js';
 
 /* 示範數據：僅供產品提案展示，非真實後台數字 */
@@ -40,6 +41,37 @@ const DEMO_HOURS = [
 ];
 
 const weekMax = Math.max(...DEMO_WEEK.map((d) => d.value));
+
+/* 示範效益模型：數字僅供互動展示，非成效承諾。 */
+const MODEL = { exposuresPerDollar: 6, claimRate: 0.05 };
+
+const nf = new Intl.NumberFormat('zh-TW');
+
+function clampNumber(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function roiBodyHTML({ budget, ticket, rate }) {
+  const exposures = Math.round(budget * MODEL.exposuresPerDollar);
+  const claims = Math.round(exposures * MODEL.claimRate);
+  const visits = Math.round(claims * (rate / 100));
+  const revenue = Math.round(visits * ticket);
+  const roi = budget > 0 ? revenue / budget : 0;
+  const tone = roi >= 3 ? 'ok' : roi >= 1 ? 'warn' : 'danger';
+  return `<div class="roi-stats">
+      <div class="stat-box"><b>${nf.format(exposures)}</b><span>預估曝光</span></div>
+      <div class="stat-box"><b>${nf.format(claims)}</b><span>預估領券</span></div>
+      <div class="stat-box"><b>${nf.format(visits)}</b><span>預估到店</span></div>
+      <div class="stat-box"><b>NT$${nf.format(revenue)}</b><span>預估營收</span></div>
+    </div>
+    <div class="roi-highlight ${tone}">
+      <span>每投入 NT$1 預估帶回</span>
+      <b>NT$${roi.toFixed(2)}</b>
+      <span class="small ${tone === 'ok' ? 'ok-text' : tone === 'warn' ? 'warn-text' : 'danger-text'}">${roi >= 3 ? '高於一般校園行銷門檻' : roi >= 1 ? '接近損益平衡' : '建議調整客單價或到店率'}</span>
+    </div>`;
+}
 
 export function renderPartners(root) {
   const interestOf = (id) => INTERESTS.find((i) => i.id === id) || { label: id, emoji: '✨' };
@@ -127,6 +159,20 @@ export function renderPartners(root) {
     </div>
     <p class="small faint center mt-8">以上圖表為版面示意，實際後台會依 Firebase Analytics 與核銷紀錄產生。</p>
 
+    <div class="section-head"><h2>合作效益試算</h2><span class="hint">互動示範模型</span></div>
+    <div class="card roi-card">
+      <label class="roi-field" for="roi-budget">
+        <span>每月預算 <b id="roi-budget-label">NT$5,000</b></span>
+        <input class="roi-range" id="roi-budget" type="range" min="1500" max="30000" step="500" value="5000" />
+      </label>
+      <div class="roi-inputs">
+        <label class="field"><span>平均客單價（元）</span><input class="input" id="roi-ticket" type="number" min="30" max="5000" step="10" value="180" inputmode="numeric" /></label>
+        <label class="field"><span>預估到店率（%）</span><input class="input" id="roi-rate" type="number" min="1" max="40" step="1" value="6" inputmode="numeric" /></label>
+      </div>
+      <div class="roi-results" id="roi-results"></div>
+      <p class="small faint roi-note">示範模型：以每 1 元預算約 6 次曝光、5% 領券率推估，非實際成效承諾。</p>
+    </div>
+
     <div class="section-head"><h2>合作方案</h2><span class="hint">皆為示範報價</span></div>
     <div class="package-list">
       ${PACKAGES.map((pkg) => `<div class="package-card ${pkg.highlight ? 'highlight' : ''}">
@@ -167,14 +213,33 @@ export function renderPartners(root) {
       <div class="value-row"><span>🚀</span><div><b>可延伸</b><p class="small muted">同一套版位可延伸到活動、徵才、租屋與校園服務。</p></div></div>
     </div>
 
-    <div class="section-head"><h2>合作洽詢</h2><span class="hint">示範聯絡信箱</span></div>
-    <div class="card contact-card">
+    <div class="section-head"><h2>合作洽詢</h2><span class="hint">示範表單</span></div>
+    <div class="card lead-card">
       <b>想在校園裡被看見？</b>
-      <p class="small muted">留下你的品牌與想推廣的內容，我們會提供客製化的校園合作建議。此為示範頁面，信箱不會真的寄出。</p>
-      <div class="contact-mail">${esc(CONTACT_EMAIL)}</div>
+      <p class="small muted">留下品牌與想推廣的內容，我們會提供客製化的校園合作建議。此為示範表單，資料只會存在這台裝置的 localStorage，不會真的寄出。</p>
+      <form id="lead-form" class="lead-form" novalidate>
+        <label class="field"><span>品牌／單位 *</span>
+          <input class="input" id="lead-brand" name="brand" maxlength="40" autocomplete="organization" placeholder="例：府城手搖飲" required />
+        </label>
+        <label class="field"><span>聯絡方式 *</span>
+          <input class="input" id="lead-contact" name="contact" maxlength="80" autocomplete="email" placeholder="Email 或手機" required />
+        </label>
+        <label class="field"><span>想洽詢的方案</span>
+          <select class="input" id="lead-package" name="packageId">
+            <option value="">不指定，請建議</option>
+            ${PACKAGES.map((pkg) => `<option value="${esc(pkg.id)}">${esc(pkg.name)} · ${esc(pkg.price)}</option>`).join('')}
+          </select>
+        </label>
+        <label class="field"><span>想推廣的內容</span>
+          <textarea class="input" id="lead-goal" name="goal" rows="3" maxlength="200" placeholder="例：平日中午學生優惠、開學季活動…"></textarea>
+        </label>
+        <button class="btn primary block" type="submit">送出示範洽詢</button>
+        <p class="small faint center" style="margin:2px 0 0">送出後可在「內容治理後台」的合作名單看到這筆示範資料。</p>
+      </form>
+      <div class="contact-mail mt-12">${esc(CONTACT_EMAIL)}</div>
       <div class="row" style="gap:8px">
         <button class="btn ghost grow" id="copy-email" type="button">複製信箱</button>
-        <a class="btn primary grow" href="mailto:${esc(CONTACT_EMAIL)}?subject=%E5%8D%97%E5%A4%A7%E5%88%86%E8%BA%AB%E5%90%88%E4%BD%9C%E6%B4%BD%E8%A9%A2">寄信洽詢</a>
+        <a class="btn ghost grow" href="mailto:${esc(CONTACT_EMAIL)}?subject=%E5%8D%97%E5%A4%A7%E5%88%86%E8%BA%AB%E5%90%88%E4%BD%9C%E6%B4%BD%E8%A9%A2">寄信洽詢</a>
       </div>
       <p class="small faint center" style="margin:10px 0 0">學生自主開發的畢業研究／實作專案，非正式上架產品。</p>
     </div>
@@ -191,13 +256,54 @@ export function renderPartners(root) {
     toast(ok ? '已複製合作信箱' : `合作信箱：${CONTACT_EMAIL}`, ok ? 'ok' : 'info', 3200);
   };
 
+  /* 互動 ROI 試算 */
+  const budgetEl = root.querySelector('#roi-budget');
+  const budgetLabel = root.querySelector('#roi-budget-label');
+  const ticketEl = root.querySelector('#roi-ticket');
+  const rateEl = root.querySelector('#roi-rate');
+  const roiResults = root.querySelector('#roi-results');
+
+  const paintRoi = () => {
+    const budget = clampNumber(budgetEl.value, 1500, 30000, 5000);
+    const ticket = clampNumber(ticketEl.value, 30, 5000, 180);
+    const rate = clampNumber(rateEl.value, 1, 40, 6);
+    budgetLabel.textContent = `NT$${nf.format(budget)}`;
+    roiResults.innerHTML = roiBodyHTML({ budget, ticket, rate });
+  };
+  budgetEl.addEventListener('input', paintRoi);
+  ticketEl.addEventListener('input', paintRoi);
+  rateEl.addEventListener('input', paintRoi);
+  paintRoi();
+
+  /* 合作洽詢：先在表單帶入方案，再捲到表單。 */
+  const leadForm = root.querySelector('#lead-form');
+  const packageSelect = root.querySelector('#lead-package');
   root.querySelectorAll('[data-inquire]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const pkg = PACKAGES.find((p) => p.id === btn.dataset.inquire);
-      const subject = encodeURIComponent(`南大分身合作洽詢：${pkg?.name || '方案'}`);
-      const body = encodeURIComponent(`你好，我對「${pkg?.name || ''}」方案有興趣，想進一步了解。\n\n品牌／單位：\n聯絡人：\n想推廣的內容：`);
-      location.href = `mailto:${CONTACT_EMAIL}?subject=${subject}&body=${body}`;
-      toast('已開啟郵件軟體（示範）', 'info', 2600);
+      packageSelect.value = btn.dataset.inquire;
+      leadForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const brand = root.querySelector('#lead-brand');
+      setTimeout(() => brand?.focus({ preventScroll: true }), 260);
+      toast('已帶入方案，填寫資料即可送出示範洽詢', 'info', 2800);
     });
+  });
+
+  leadForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const brandInput = root.querySelector('#lead-brand');
+    const contactInput = root.querySelector('#lead-contact');
+    const goalInput = root.querySelector('#lead-goal');
+    const brand = brandInput.value.trim();
+    const contact = contactInput.value.trim();
+    if (!brand) { brandInput.focus(); toast('請填寫品牌或單位名稱', 'warn'); return; }
+    if (!contact) { contactInput.focus(); toast('請留下 Email 或手機', 'warn'); return; }
+    addLead({
+      brand,
+      contact,
+      goal: goalInput.value.trim(),
+      packageId: packageSelect.value,
+    });
+    leadForm.reset();
+    toast('已送出示範洽詢，可在治理後台查看', 'ok', 3200);
   });
 }

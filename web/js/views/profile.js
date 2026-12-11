@@ -1,6 +1,7 @@
 import { INTERESTS } from '../data.js';
 import { noteCardHTML } from '../note-card.js';
-import { badgesForUser, exportData, getState, levelInfo, logout, resetDemo, savedNotes, statsForUser, streakCount, updateUser } from '../store.js';
+import { adminStats, badgesForUser, exportData, getState, levelInfo, logout, resetDemo, savedNotes, statsForUser, streakCount, updateUser } from '../store.js';
+import { dismissInstall, installState, onInstallChange, openInstallHelp, promptInstall } from '../pwa.js';
 import { askConfirm, avatarHTML, copyText, esc, fmtDate, openSheet, refresh, toast } from '../ui.js';
 
 export function renderProfile(root) {
@@ -16,6 +17,9 @@ export function renderProfile(root) {
     .map((id) => INTERESTS.find((i) => i.id === id))
     .filter(Boolean);
   const shareUrl = `${location.origin}${location.pathname}${location.search}`;
+  const install = installState();
+  const admin = adminStats();
+  const adminPending = admin.pending + admin.reports;
 
   root.innerHTML = `<section class="view">
     <header class="appbar">
@@ -59,6 +63,16 @@ export function renderProfile(root) {
       <div class="stat-box"><b>${stats.saved}</b><span>收藏</span></div>
     </div>
 
+    ${install.installed
+      ? `<div class="install-card profile-install is-installed"><span class="install-icon">✅</span><div class="grow"><b>已加入主畫面</b><span class="small faint">你正在用 App 模式使用南大分身。</span></div></div>`
+      : install.visible
+        ? `<div class="install-card profile-install" id="profile-install">
+            <span class="install-icon">📲</span>
+            <div class="grow"><b>安裝南大分身 App</b><span class="small faint">加到主畫面，全螢幕開啟、離線也能看情報。</span></div>
+            <button class="btn small primary" id="profile-install-btn" type="button">${install.canPrompt ? '安裝' : '怎麼裝？'}</button>
+          </div>`
+        : ''}
+
     <div class="section-head"><h2>徽章</h2><span class="hint">已解鎖 ${unlocked.length}/${badges.length}</span></div>
     <div class="badge-strip">
       ${badges.map((b) => `<div class="badge-pill ${b.unlocked ? 'unlocked' : 'locked'}" title="${esc(b.desc)}">
@@ -95,6 +109,8 @@ export function renderProfile(root) {
       <button type="button" id="go-missions"><span class="ico">🎯</span>每日任務與排行榜<span class="arrow">Lv.${level.level} ›</span></button>
       <button type="button" id="go-game"><span class="ico">🕹️</span>塗鴉躲貓貓<span class="arrow">最佳 ${state.gameBest} 分 ›</span></button>
       <button type="button" id="go-partners"><span class="ico">🤝</span>企業合作與校園商家<span class="arrow">示範方案 ›</span></button>
+      <button type="button" id="go-admin"><span class="ico">🛡️</span>內容治理後台${adminPending ? `<span class="badge danger">${adminPending} 待處理</span>` : ''}<span class="arrow">示範 ›</span></button>
+      <button type="button" id="go-pwa"><span class="ico">📲</span>安裝到手機主畫面<span class="arrow">${install.installed ? '已安裝 ›' : '教學 ›'}</span></button>
       <button type="button" id="export"><span class="ico">📤</span>匯出我的資料（JSON）<span class="arrow">›</span></button>
       <button type="button" id="reset"><span class="ico">🔄</span><span class="danger-text">重設示範資料</span><span class="arrow">›</span></button>
       <button type="button" id="logout"><span class="ico">🚪</span><span class="danger-text">登出</span><span class="arrow">›</span></button>
@@ -114,7 +130,7 @@ export function renderProfile(root) {
 
     <div class="section-head"><h2>關於</h2></div>
     <div class="card" style="padding:14px;display:grid;gap:8px">
-      <div class="row"><b class="grow">南大分身 NUTN Avatar</b><span class="badge">Web Demo v2.0</span></div>
+      <div class="row"><b class="grow">南大分身 NUTN Avatar</b><span class="badge">Web Demo v3.0</span></div>
       <p class="small faint">依《南大分身 NUTN Avatar》專案需求製作的網頁版示範。原專案以 Unity 6 + AR Foundation + ARCore Geospatial + Firebase 開發；本版以純前端重現主要互動流程，資料儲存在瀏覽器 localStorage。</p>
       <div class="row" style="gap:8px;flex-wrap:wrap">
         <a class="btn small ghost" href="https://github.com/isofuckungtired/nutn-avatar" target="_blank" rel="noopener noreferrer">GitHub 原始碼 ↗</a>
@@ -132,6 +148,30 @@ export function renderProfile(root) {
   root.querySelector('#go-missions').onclick = () => { location.hash = '#/missions'; };
   root.querySelector('#go-game').onclick = () => { location.hash = '#/game'; };
   root.querySelector('#go-partners').onclick = () => { location.hash = '#/partners'; };
+  root.querySelector('#go-admin').onclick = () => { location.hash = '#/admin'; };
+
+  const goPwa = root.querySelector('#go-pwa');
+  if (goPwa) {
+    goPwa.onclick = async () => {
+      if (install.installed) { toast('已經加入主畫面了，謝謝你！', 'ok'); return; }
+      const result = await promptInstall();
+      if (result.ok) { toast('正在安裝南大分身…', 'ok'); dismissInstall(); return; }
+      if (result.ios || result.manual || !result.ok) openInstallHelp();
+    };
+  }
+
+  const installBtn = root.querySelector('#profile-install-btn');
+  if (installBtn) {
+    installBtn.onclick = async () => {
+      const result = await promptInstall();
+      if (result.ok) { toast('正在安裝南大分身…', 'ok'); return; }
+      if (result.ios || result.manual) openInstallHelp();
+      else toast(result.reason || '此瀏覽器暫不支援自動安裝', 'warn');
+    };
+    const off = onInstallChange((snap) => {
+      if (snap.installed) { off(); refresh(); }
+    });
+  }
 
   root.querySelector('#edit-interests').onclick = () => {
     const selected = new Set(user.interests || []);
