@@ -1,0 +1,19 @@
+{
+  "name": "南大分身 NUTN Avatar",
+  "short_name": "南大分身",
+  "description": "國立臺南大學校園 AR 社交應用的網頁版示範。",
+  "lang": "zh-Hant",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b1020",
+  "theme_color": "#0b1020",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

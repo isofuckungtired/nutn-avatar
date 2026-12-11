@@ -1,0 +1,14 @@
+# 金鑰與本機設定
+google-services.json
+GoogleService-Info.plist
+.env
+.env.*
+
+# 作業系統
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 依賴與暫存
+node_modules/
+*.log
