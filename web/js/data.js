@@ -181,6 +181,57 @@ export const SPONSORS = [
   },
 ];
 
+/* 優惠券（示範資料）：商家可建立、停用，學生領取後由店家核銷。 */
+export const COUPONS = [
+  {
+    id: 'cp1', sponsorId: 'sp1', title: '第二杯半價', emoji: '☕',
+    description: '內用或外帶任選兩杯，第二杯半價。期中考週讀書必備。',
+    code: 'NUTN-ABL-50', reward: '第二杯半價', quota: 200, active: true,
+    createdAt: '2026-11-20T08:00:00.000Z',
+  },
+  {
+    id: 'cp2', sponsorId: 'sp2', title: '咖哩加蛋免費', emoji: '🍛',
+    description: '出示本券，任選咖哩免費加一顆半熟蛋。',
+    code: 'NUTN-CURRY-EGG', reward: '免費加蛋', quota: 300, active: true,
+    createdAt: '2026-11-22T08:00:00.000Z',
+  },
+  {
+    id: 'cp3', sponsorId: 'sp3', title: '裝訂 9 折', emoji: '🖨️',
+    description: '論文、報告裝訂 9 折，滿 300 元再送封面。',
+    code: 'NUTN-PRINT-90', reward: '裝訂 9 折', quota: 120, active: true,
+    createdAt: '2026-11-25T08:00:00.000Z',
+  },
+  {
+    id: 'cp4', sponsorId: 'sp1', title: '期末週大杯升級', emoji: '🥤',
+    description: '期末週限定，中杯免費升級大杯，每日限量 30 杯。',
+    code: 'NUTN-FINAL-UP', reward: '免費升級大杯', quota: 30, active: true,
+    createdAt: '2026-12-01T08:00:00.000Z',
+  },
+  {
+    id: 'cp5', sponsorId: 'sp2', title: '晚餐折 15 元', emoji: '🌙',
+    description: '17:00 後出示本券，晚餐時段折 15 元。',
+    code: 'NUTN-DINNER-15', reward: '折 15 元', quota: 150, active: false,
+    createdAt: '2026-11-10T08:00:00.000Z',
+  },
+];
+
+/* 商家後台的示範基線：與本機即時事件分開標示，避免誤認為真實成效。 */
+export const MERCHANT_BASELINE = {
+  sp1: { views: 1820, claims: 143, redemptions: 92, revenue: 18400 },
+  sp2: { views: 2460, claims: 268, redemptions: 171, revenue: 25650 },
+  sp3: { views: 980, claims: 86, redemptions: 61, revenue: 12200 },
+};
+
+export const LEAD_STAGES = [
+  { id: 'new', label: '新洽詢', emoji: '✨' },
+  { id: 'contacted', label: '已聯繫', emoji: '📞' },
+  { id: 'proposal', label: '已報價', emoji: '📄' },
+  { id: 'won', label: '合作成立', emoji: '🤝' },
+  { id: 'lost', label: '暫緩', emoji: '⏸️' },
+];
+
+export const leadStageOf = (id) => LEAD_STAGES.find((stage) => stage.id === id) || LEAD_STAGES[0];
+
 export const PACKAGES = [
   {
     id: 'starter', name: '曝光起步', price: 'NT$1,500', unit: '/ 月', emoji: '📣',

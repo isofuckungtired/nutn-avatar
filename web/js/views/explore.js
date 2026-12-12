@@ -11,7 +11,10 @@ import {
 import { noteCardHTML, displayAuthor } from '../note-card.js';
 import { distanceMeters, distanceUnits, renderMapSVG } from '../map.js';
 import {
+  activeCoupons,
   checkIn,
+  claimCoupon,
+  couponStats,
   dailyPoll,
   events,
   getCheckin,
@@ -20,9 +23,11 @@ import {
   levelInfo,
   markNotificationsRead,
   missionList,
+  myCouponClaims,
   notifications,
   streakCount,
   toggleEventRsvp,
+  trackEvent,
   unreadCount,
   visibleNotes,
   votePoll,
@@ -128,32 +133,95 @@ function spotSheet(spotId) {
   });
 }
 
+function claimedCouponIds() {
+  return new Set(myCouponClaims().map((claim) => claim.couponId));
+}
+
+function couponSheet(couponId) {
+  const coupon = activeCoupons().find((item) => item.id === couponId);
+  if (!coupon) return;
+  const sponsor = SPONSORS.find((s) => s.id === coupon.sponsorId);
+  trackEvent('coupon_view', { couponId: coupon.id, sponsorId: coupon.sponsorId });
+  const mine = myCouponClaims().find((claim) => claim.couponId === coupon.id);
+  openSheet({
+    title: `${coupon.emoji} ${coupon.title}`,
+    content: `<div class="sponsor-sheet">
+      <p class="small muted" style="margin:-4px 0 12px">${esc(sponsor?.name || '校園合作商家')} · ${esc(coupon.description || coupon.reward)}</p>
+      <div class="coupon-card" style="--sp:${sponsor?.color || '#7c5cff'}">
+        <span class="badge warn">${mine ? (mine.status === 'redeemed' ? '已核銷' : '已領取') : '校園限定優惠'}</span>
+        <b>${esc(coupon.reward || coupon.title)}</b>
+        <span class="coupon-code">${mine ? esc(mine.code) : '領取後產生專屬核銷碼'}</span>
+      </div>
+      <div class="sponsor-facts">
+        <span>📍 ${esc(sponsor?.address || '校園周邊')}</span>
+        <span>🎟 限量 ${coupon.quota || '不限'} 份</span>
+      </div>
+      ${mine
+        ? `<p class="small faint center" style="margin:8px 0 0">${mine.status === 'redeemed' ? '這張優惠券已使用完畢。' : '到店出示「我的優惠券」中的核銷碼，由店家確認後折抵。'}</p>
+           <a class="btn ghost block mt-12" href="#/profile">查看我的優惠券</a>`
+        : `<button class="btn primary block" id="claim-coupon" type="button">領取優惠券</button>`}
+      <p class="small faint center" style="margin:10px 0 0">示範合作商家與優惠，非真實交易；資料存在這台裝置。</p>
+    </div>`,
+    onMount(body, close) {
+      const btn = body.querySelector('#claim-coupon');
+      if (!btn) return;
+      btn.onclick = () => {
+        const result = claimCoupon(coupon.id);
+        if (!result.ok) { toast(result.reason, result.already ? 'info' : 'warn'); return; }
+        btn.disabled = true;
+        btn.textContent = '已領取 ✓';
+        toast('已領取優惠券，可在「我的」查看核銷碼', 'ok', 3000);
+        setTimeout(() => { close(); refresh(); }, 500);
+      };
+    },
+  });
+}
+
 function sponsorSheet(sponsorId) {
   const sponsor = SPONSORS.find((s) => s.id === sponsorId);
   if (!sponsor) return;
-  const code = `NUTN-${sponsor.id.toUpperCase()}`;
+  trackEvent('coupon_view', { sponsorId: sponsor.id, source: 'sponsor_sheet' });
+  const coupons = activeCoupons().filter((coupon) => coupon.sponsorId === sponsor.id);
+  const mineIds = claimedCouponIds();
   openSheet({
     title: `${sponsor.emoji} ${sponsor.name}`,
     content: `<div class="sponsor-sheet">
       <p class="small muted" style="margin:-4px 0 12px">${esc(sponsor.tagline)}</p>
-      <div class="coupon-card" style="--sp:${sponsor.color}">
-        <span class="badge warn">校園限定優惠</span>
-        <b>${esc(sponsor.offer)}</b>
-        <span class="coupon-code">${code}</span>
-      </div>
+      ${coupons.length
+        ? `<div class="coupon-list">
+            ${coupons.map((coupon) => {
+              const mine = mineIds.has(coupon.id);
+              return `<div class="coupon-card" style="--sp:${sponsor.color}">
+                <span class="badge ${mine ? 'ok' : 'warn'}">${mine ? '已領取' : '校園限定優惠'}</span>
+                <b>${esc(coupon.title)}</b>
+                <span class="small faint">${esc(coupon.description || coupon.reward)}</span>
+                <div class="row" style="gap:8px;margin-top:6px">
+                  <code class="coupon-code grow">${mine ? esc(myCouponClaims().find((c) => c.couponId === coupon.id)?.code || coupon.code) : esc(coupon.code)}</code>
+                  <button class="btn small ${mine ? 'ghost' : 'soft'}" type="button" data-claim="${esc(coupon.id)}" ${mine ? 'disabled' : ''}>${mine ? '已領取' : '領取'}</button>
+                </div>
+              </div>`;
+            }).join('')}
+          </div>`
+        : '<div class="empty" style="padding:18px"><strong>目前沒有優惠券</strong>商家正在準備新的校園優惠。</div>'}
       <div class="sponsor-facts">
         <span>📍 ${esc(sponsor.address)}</span>
         <span>⭐ ${sponsor.stats.rating}</span>
-        <span>🎟 已領 ${sponsor.stats.coupons} 次</span>
+        <span>🎟 已領 ${sponsor.stats.coupons} 次（示範）</span>
       </div>
-      <button class="btn primary block" id="copy-coupon" type="button">複製優惠碼</button>
       <p class="small faint center" style="margin:10px 0 0">示範合作商家與優惠，非真實交易。</p>
     </div>`,
     onMount(body) {
-      body.querySelector('#copy-coupon').onclick = async () => {
-        const ok = await copyText(code);
-        toast(ok ? '已複製優惠碼' : `優惠碼：${code}`, ok ? 'ok' : 'info', 2600);
-      };
+      body.querySelectorAll('[data-claim]').forEach((btn) => {
+        btn.onclick = () => {
+          const result = claimCoupon(btn.dataset.claim);
+          if (!result.ok) { toast(result.reason, result.already ? 'info' : 'warn'); return; }
+          btn.disabled = true;
+          btn.textContent = '已領取';
+          btn.classList.add('ghost');
+          toast('已領取優惠券，可在「我的」查看核銷碼', 'ok', 3000);
+          refresh();
+        };
+      });
     },
   });
 }
@@ -414,6 +482,30 @@ export function renderExplore(root) {
     </div>
     <a class="partner-cta" href="#/partners">想讓你的品牌出現在這裡？看合作方案 <span>→</span></a>
 
+    <div class="section-head">
+      <h2>校園優惠券</h2>
+      <a class="hint link" href="#/profile">我的優惠券 ${myCouponClaims().length} 張 ›</a>
+    </div>
+    ${activeCoupons().length
+      ? `<div class="coupon-strip" id="coupon-strip">
+          ${activeCoupons().slice(0, 5).map((coupon) => {
+            const sponsor = SPONSORS.find((sp) => sp.id === coupon.sponsorId);
+            const mine = myCouponClaims().find((claim) => claim.couponId === coupon.id);
+            const stats = couponStats(coupon.id);
+            return `<button class="coupon-tile" type="button" data-coupon="${esc(coupon.id)}" style="--sp:${sponsor?.color || '#7c5cff'}">
+              <span class="coupon-tile-top">
+                <span class="coupon-emoji">${coupon.emoji || '🎟️'}</span>
+                <span class="badge ${mine ? 'ok' : 'warn'}">${mine ? (mine.status === 'redeemed' ? '已核銷' : '已領取') : '可領取'}</span>
+              </span>
+              <b>${esc(coupon.title)}</b>
+              <span class="coupon-reward">${esc(coupon.reward || coupon.description)}</span>
+              <span class="small faint">${esc(sponsor?.name || '校園商家')} · ${stats.remaining == null ? '不限量' : `剩 ${stats.remaining} 份`}</span>
+            </button>`;
+          }).join('')}
+        </div>
+        <p class="small faint center" style="margin:8px 0 0">點卡片領取專屬核銷碼；合作商家與優惠皆為示範資料。</p>`
+      : '<div class="empty"><strong>目前沒有優惠券</strong>商家正在準備新的校園優惠。</div>'}
+
     <div class="section-head"><h2>期間限定</h2><span class="hint">規劃中的小遊戲</span></div>
     <button class="card" id="game-banner" type="button" style="display:flex;align-items:center;gap:12px;padding:14px;width:100%;text-align:left;border-color:rgba(251,146,60,.3);background:linear-gradient(120deg,rgba(251,146,60,.14),transparent 65%),var(--surface)">
       <span style="font-size:28px">🎨</span>
@@ -508,6 +600,11 @@ export function renderExplore(root) {
   root.querySelector('#sponsors').addEventListener('click', (e) => {
     const card = e.target.closest('[data-sponsor]');
     if (card) sponsorSheet(card.dataset.sponsor);
+  });
+
+  root.querySelector('#coupon-strip')?.addEventListener('click', (e) => {
+    const tile = e.target.closest('[data-coupon]');
+    if (tile) couponSheet(tile.dataset.coupon);
   });
 
   root.querySelector('#events').addEventListener('click', (e) => {

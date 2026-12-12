@@ -1,8 +1,170 @@
-import { INTERESTS } from '../data.js';
+import { INTERESTS, SPONSORS } from '../data.js';
 import { noteCardHTML } from '../note-card.js';
-import { adminStats, badgesForUser, exportData, getState, levelInfo, logout, resetDemo, savedNotes, statsForUser, streakCount, updateUser } from '../store.js';
+import {
+  adminStats,
+  badgesForUser,
+  cloudStatus,
+  currentDemoRole,
+  exportData,
+  getState,
+  levelInfo,
+  logout,
+  myCouponClaims,
+  pullCloud,
+  pushCloud,
+  resetDemo,
+  savedNotes,
+  setDemoRole,
+  signInCloud,
+  signOutCloud,
+  signUpCloud,
+  statsForUser,
+  streakCount,
+  updateUser,
+} from '../store.js';
+import { ROLES, roleOf } from '../roles.js';
 import { dismissInstall, installState, onInstallChange, openInstallHelp, promptInstall } from '../pwa.js';
-import { askConfirm, avatarHTML, copyText, esc, fmtDate, openSheet, refresh, toast } from '../ui.js';
+import { askConfirm, avatarHTML, copyText, esc, fmtDate, openSheet, refresh, timeAgo, toast } from '../ui.js';
+
+function couponClaimHTML(claim) {
+  const sponsor = SPONSORS.find((sp) => sp.id === claim.sponsorId);
+  const redeemed = claim.status === 'redeemed';
+  return `<div class="my-coupon ${redeemed ? 'used' : ''}">
+    <span class="coupon-emoji">${claim.coupon?.emoji || sponsor?.emoji || '🎟️'}</span>
+    <div class="grow">
+      <b>${esc(claim.couponTitle)}</b>
+      <span class="small faint">${esc(sponsor?.name || '校園商家')} · ${redeemed ? '已核銷' : `領取於 ${timeAgo(claim.claimedAt)}`}</span>
+      <code class="coupon-code">${esc(claim.code)}</code>
+    </div>
+    ${redeemed
+      ? '<span class="badge">已使用</span>'
+      : `<button class="btn small ghost" type="button" data-copy-code="${esc(claim.code)}">複製碼</button>`}
+  </div>`;
+}
+
+function roleSwitchHTML(currentId = currentDemoRole()) {
+  const currentRole = roleOf(currentId);
+  return `<div class="card role-switch">
+    <div class="row">
+      <b class="grow">示範身分</b>
+      <span class="badge brand">${currentRole.emoji} ${esc(currentRole.label)}</span>
+    </div>
+    <p class="small faint" style="margin:4px 0 10px">一鍵切換角色，體驗學生、內容管理員、合作商家與平台管理員看到的畫面與權限。正式版由登入帳號決定。</p>
+    <div class="role-grid">
+      ${ROLES.map((item) => `<button class="role-btn ${item.id === currentId ? 'on' : ''}" type="button" data-role="${item.id}" aria-pressed="${item.id === currentId}">
+        <span>${item.emoji}</span><b>${esc(item.label)}</b><i>${esc(item.desc)}</i>
+      </button>`).join('')}
+    </div>
+  </div>`;
+}
+
+function cloudHelpSheet() {
+  openSheet({
+    title: '雲端同步與 Firebase 設定',
+    content: `<div class="cloud-help">
+      <p class="small muted" style="margin:-4px 0 10px">預設不需要金鑰：所有功能都能在本機示範。填入 Firebase 設定後，同一份 store 會同步到 <code>users/{uid}.state</code>。</p>
+      <ol class="small">
+        <li>建立 Firebase 專案，啟用 Authentication 的 Email/Password 與 Firestore。</li>
+        <li>在 <code>web/js/config.js</code> 填入 firebase 設定，並把 <code>backend</code> 改為 <code>'firebase'</code>。</li>
+        <li>在 Firestore 規則限制使用者只能讀寫自己的文件（範例）：</li>
+      </ol>
+      <pre class="code-block">rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    match /users/{uid} {
+      allow read, write: if request.auth != null
+        &amp;&amp; request.auth.uid == uid;
+    }
+  }
+}</pre>
+      <p class="small faint">這是單一狀態文件的 MVP；正式多使用者版本建議拆成 notes、claims、redemptions 等集合，並把治理與核銷搬到伺服器。</p>
+      <p class="small faint">未設定或連線失敗時會自動留在本機模式，不會影響既有功能。</p>
+    </div>`,
+  });
+}
+
+function cloudAuthSheet(mode = 'signin') {
+  openSheet({
+    title: '雲端帳號',
+    content: `<div class="cloud-auth">
+      <div class="chip-row" style="margin-bottom:12px">
+        <button class="chip" type="button" data-mode="signin" aria-pressed="${mode === 'signin'}">登入</button>
+        <button class="chip" type="button" data-mode="signup" aria-pressed="${mode === 'signup'}">註冊</button>
+      </div>
+      <label class="field"><span>Email</span><input class="input" id="cloud-email" type="email" autocomplete="email" placeholder="you@example.com" /></label>
+      <label class="field mt-8"><span>密碼（至少 6 碼）</span><input class="input" id="cloud-password" type="password" autocomplete="current-password" placeholder="••••••" /></label>
+      <p class="small faint" style="margin:8px 0 0" id="cloud-auth-hint">${mode === 'signin' ? '登入後會下載你的雲端資料。' : '註冊後會把這台裝置的資料上傳成第一份備份。'}</p>
+      <button class="btn primary block mt-12" id="cloud-submit" type="button">${mode === 'signin' ? '登入' : '建立帳號'}</button>
+      <p class="small faint center" style="margin:10px 0 0">示範站預設沒有 Firebase 金鑰；未設定時此表單不會送出任何資料。</p>
+    </div>`,
+    onMount(body, close) {
+      let current = mode;
+      const emailEl = body.querySelector('#cloud-email');
+      const passwordEl = body.querySelector('#cloud-password');
+      const hint = body.querySelector('#cloud-auth-hint');
+      const submit = body.querySelector('#cloud-submit');
+      body.querySelectorAll('[data-mode]').forEach((btn) => {
+        btn.onclick = () => {
+          current = btn.dataset.mode;
+          body.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+          hint.textContent = current === 'signin' ? '登入後會下載你的雲端資料。' : '註冊後會把這台裝置的資料上傳成第一份備份。';
+          submit.textContent = current === 'signin' ? '登入' : '建立帳號';
+        };
+      });
+      submit.onclick = async () => {
+        const email = emailEl.value.trim();
+        const password = passwordEl.value;
+        if (!email || !password) { toast('請填寫 Email 與密碼', 'warn'); return; }
+        submit.disabled = true;
+        submit.textContent = '處理中…';
+        const result = current === 'signin'
+          ? await signInCloud({ email, password })
+          : await signUpCloud({ email, password });
+        submit.disabled = false;
+        submit.textContent = current === 'signin' ? '登入' : '建立帳號';
+        if (!result.ok) { toast(result.reason || '雲端操作失敗', 'warn', 4200); return; }
+        toast(current === 'signin' ? '已登入並同步雲端資料' : '帳號已建立，資料已備份', 'ok', 3200);
+        close();
+        refresh();
+      };
+    },
+  });
+}
+
+function cloudCardHTML(status = cloudStatus()) {
+  const configured = status.configured;
+  const ready = status.kind === 'firebase';
+  const user = status.user;
+  const cloud = status;
+  return `<div class="card cloud-card">
+    <div class="row">
+      <span class="cloud-icon">${ready ? '☁️' : '💾'}</span>
+      <div class="grow">
+        <b>${ready ? 'Firebase 雲端同步' : '本機示範模式'}</b>
+        <span class="small faint">${ready
+          ? (user ? `已登入 ${esc(user.email || user.uid)}` : '已設定 Firebase，尚未登入')
+          : configured ? '已填入設定，但 Firebase 尚未就緒' : '資料只存在這台裝置的 localStorage'}</span>
+      </div>
+      <span class="badge ${ready && user ? 'ok' : 'warn'}">${ready && user ? '已連線' : '本機'}</span>
+    </div>
+    ${cloud.error ? `<p class="small danger-text" style="margin:8px 0 0">${esc(cloud.error)}</p>` : ''}
+    <div class="cloud-meta">
+      <span>後端：${esc(cloud.kind)}</span>
+      <span>${cloud.lastSyncAt ? `上次同步 ${timeAgo(cloud.lastSyncAt)}` : '尚未同步'}</span>
+      <span>狀態：${esc(cloud.note || '正常')}</span>
+    </div>
+    <div class="row mt-12" style="gap:8px;flex-wrap:wrap">
+      ${ready && !user ? '<button class="btn small primary" id="cloud-auth" type="button">登入 / 註冊</button>' : ''}
+      ${ready && user ? '<button class="btn small primary" id="cloud-push" type="button">上傳到雲端</button>' : ''}
+      ${ready && user ? '<button class="btn small ghost" id="cloud-pull" type="button">從雲端下載</button>' : ''}
+      ${ready && user ? '<button class="btn small ghost" id="cloud-signout" type="button">登出雲端</button>' : ''}
+      <button class="btn small ghost" id="cloud-help" type="button">設定說明</button>
+    </div>
+    <p class="small faint" style="margin:8px 0 0">${ready
+      ? '同步採單一狀態文件 MVP；治理與核銷正式版需移到伺服器。'
+      : '未設定 Firebase 時不會載入外部 SDK，也不會產生錯誤；所有功能照常可用。'}</p>
+  </div>`;
+}
 
 export function renderProfile(root) {
   const state = getState();
@@ -19,7 +181,11 @@ export function renderProfile(root) {
   const shareUrl = `${location.origin}${location.pathname}${location.search}`;
   const install = installState();
   const admin = adminStats();
-  const adminPending = admin.pending + admin.reports;
+  const adminPending = admin.pending + admin.reports + admin.appeals + admin.quarantined;
+  const claims = myCouponClaims();
+  const cloud = cloudStatus();
+  const demoRole = currentDemoRole();
+  const role = roleOf(demoRole);
 
   root.innerHTML = `<section class="view">
     <header class="appbar">
@@ -73,6 +239,12 @@ export function renderProfile(root) {
           </div>`
         : ''}
 
+    <div class="section-head"><h2>我的優惠券</h2><span class="hint">${claims.length} 張 · 出示核銷碼</span></div>
+    ${claims.length
+      ? `<div class="my-coupon-list" id="my-coupons">${claims.map(couponClaimHTML).join('')}</div>
+         <p class="small faint center" style="margin:8px 0 0">示範合作商家；核銷後狀態會同步到商家後台。</p>`
+      : '<div class="empty"><strong>還沒有優惠券</strong>回首頁的「校園優惠券」領取，結帳時出示核銷碼。</div>'}
+
     <div class="section-head"><h2>徽章</h2><span class="hint">已解鎖 ${unlocked.length}/${badges.length}</span></div>
     <div class="badge-strip">
       ${badges.map((b) => `<div class="badge-pill ${b.unlocked ? 'unlocked' : 'locked'}" title="${esc(b.desc)}">
@@ -103,12 +275,17 @@ export function renderProfile(root) {
       </div>
     </div>
 
+    <div class="section-head"><h2>示範身分與雲端</h2><span class="hint">v4 後端與權限</span></div>
+    ${roleSwitchHTML()}
+    <div class="mt-12">${cloudCardHTML()}</div>
+
     <div class="section-head"><h2>設定與工具</h2></div>
     <div class="menu">
       <button type="button" id="go-avatar"><span class="ico">🎨</span>編輯我的分身<span class="arrow">›</span></button>
       <button type="button" id="go-missions"><span class="ico">🎯</span>每日任務與排行榜<span class="arrow">Lv.${level.level} ›</span></button>
       <button type="button" id="go-game"><span class="ico">🕹️</span>塗鴉躲貓貓<span class="arrow">最佳 ${state.gameBest} 分 ›</span></button>
       <button type="button" id="go-partners"><span class="ico">🤝</span>企業合作與校園商家<span class="arrow">示範方案 ›</span></button>
+      <button type="button" id="go-merchant"><span class="ico">🏪</span>合作商家後台<span class="arrow">成效與核銷 ›</span></button>
       <button type="button" id="go-admin"><span class="ico">🛡️</span>內容治理後台${adminPending ? `<span class="badge danger">${adminPending} 待處理</span>` : ''}<span class="arrow">示範 ›</span></button>
       <button type="button" id="go-pwa"><span class="ico">📲</span>安裝到手機主畫面<span class="arrow">${install.installed ? '已安裝 ›' : '教學 ›'}</span></button>
       <button type="button" id="export"><span class="ico">📤</span>匯出我的資料（JSON）<span class="arrow">›</span></button>
@@ -119,19 +296,21 @@ export function renderProfile(root) {
     <div class="section-head"><h2>隱私與安全</h2></div>
     <div class="card" style="padding:14px">
       <p class="privacy" style="padding:0">
-        <b>相機畫面不上傳。</b>AR 畫面只在你裝置上處理；本 Web 版更不會把任何資料送出瀏覽器。<br/>
+        <b>相機畫面不上傳。</b>AR 畫面只在你裝置上處理；本機模式不會把任何資料送出瀏覽器。<br/>
         <b>座標抽象化。</b>示範版使用 0–100 的示意座標，不對應真實 GPS。<br/>
-        <b>審核機制。</b>新留言預設為「審核中」，通過後才公開；示範版提供模擬審核按鈕。<br/>
+        <b>審核與申訴。</b>新留言預設為「審核中」，通過後才公開；被退回或隔離可提出申訴。<br/>
+        <b>自動標記。</b>個資、廣告、騷擾與高風險交易會先標記或阻擋；正式版由伺服器執行同一套規則。<br/>
         <b>地理圍籬。</b>教室、宿舍、廁所、行政區與施工區不開放留言。<br/>
-        <b>匿名與檢舉。</b>匿名留言仍保留管理紀錄；任何留言都可檢舉，交由管理員處理。<br/>
+        <b>匿名與稽核。</b>匿名留言仍保留管理紀錄；治理與核銷操作都會留下稽核紀錄。<br/>
+        <b>雲端。</b>只有填入 Firebase 設定並登入後才會上傳；未設定時完全留在本機。<br/>
         <b>身分顯示。</b>介面僅顯示暱稱，不公開信箱。
       </p>
     </div>
 
     <div class="section-head"><h2>關於</h2></div>
     <div class="card" style="padding:14px;display:grid;gap:8px">
-      <div class="row"><b class="grow">南大分身 NUTN Avatar</b><span class="badge">Web Demo v3.0</span></div>
-      <p class="small faint">依《南大分身 NUTN Avatar》專案需求製作的網頁版示範。原專案以 Unity 6 + AR Foundation + ARCore Geospatial + Firebase 開發；本版以純前端重現主要互動流程，資料儲存在瀏覽器 localStorage。</p>
+      <div class="row"><b class="grow">南大分身 NUTN Avatar</b><span class="badge">Web Demo v4.0</span></div>
+      <p class="small faint">依《南大分身 NUTN Avatar》專案需求製作的網頁版示範。原專案以 Unity 6 + AR Foundation + ARCore Geospatial + Firebase 開發；本版以純前端重現主要互動流程，資料預設儲存在瀏覽器 localStorage，可切換 Firebase 後端。</p>
       <div class="row" style="gap:8px;flex-wrap:wrap">
         <a class="btn small ghost" href="https://github.com/isofuckungtired/nutn-avatar" target="_blank" rel="noopener noreferrer">GitHub 原始碼 ↗</a>
         <button class="btn small ghost" id="copy-link" type="button">複製本站連結</button>
@@ -148,7 +327,68 @@ export function renderProfile(root) {
   root.querySelector('#go-missions').onclick = () => { location.hash = '#/missions'; };
   root.querySelector('#go-game').onclick = () => { location.hash = '#/game'; };
   root.querySelector('#go-partners').onclick = () => { location.hash = '#/partners'; };
+  root.querySelector('#go-merchant').onclick = () => { location.hash = '#/merchant'; };
   root.querySelector('#go-admin').onclick = () => { location.hash = '#/admin'; };
+
+  root.querySelectorAll('[data-role]').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.dataset.role === demoRole) return;
+      setDemoRole(btn.dataset.role);
+      toast(`已切換為${roleOf(btn.dataset.role).label}，可到治理或商家後台查看`, 'ok', 3000);
+      refresh();
+    };
+  });
+
+  root.querySelectorAll('[data-copy-code]').forEach((btn) => {
+    btn.onclick = async () => {
+      const ok = await copyText(btn.dataset.copyCode);
+      toast(ok ? '已複製核銷碼，出示給店家' : `核銷碼：${btn.dataset.copyCode}`, ok ? 'ok' : 'info', 3000);
+    };
+  });
+
+  const cloudHelp = root.querySelector('#cloud-help');
+  if (cloudHelp) cloudHelp.onclick = () => cloudHelpSheet();
+
+  const cloudAuth = root.querySelector('#cloud-auth');
+  if (cloudAuth) cloudAuth.onclick = () => cloudAuthSheet('signin');
+
+  const cloudPush = root.querySelector('#cloud-push');
+  if (cloudPush) {
+    cloudPush.onclick = async () => {
+      cloudPush.disabled = true;
+      const result = await pushCloud();
+      cloudPush.disabled = false;
+      if (!result.ok) { toast(result.reason || '上傳失敗', 'warn', 3600); return; }
+      toast('已上傳到雲端', 'ok');
+      refresh();
+    };
+  }
+
+  const cloudPull = root.querySelector('#cloud-pull');
+  if (cloudPull) {
+    cloudPull.onclick = async () => {
+      const yes = await askConfirm('從雲端下載會覆蓋這台裝置目前的資料，確定要繼續嗎？', {
+        title: '從雲端下載',
+        okText: '下載並覆蓋',
+        danger: true,
+      });
+      if (!yes) return;
+      const result = await pullCloud();
+      if (!result.ok) { toast(result.reason || '下載失敗', 'warn', 3600); return; }
+      toast('已下載雲端資料', 'ok');
+      refresh();
+    };
+  }
+
+  const cloudSignOut = root.querySelector('#cloud-signout');
+  if (cloudSignOut) {
+    cloudSignOut.onclick = async () => {
+      const result = await signOutCloud();
+      if (!result.ok) { toast(result.reason || '登出失敗', 'warn'); return; }
+      toast('已登出雲端帳號，本機資料保留', 'info');
+      refresh();
+    };
+  }
 
   const goPwa = root.querySelector('#go-pwa');
   if (goPwa) {

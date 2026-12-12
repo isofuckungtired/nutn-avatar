@@ -234,6 +234,63 @@ export function askConfirm(message, { title = '確認', okText = '確定', dange
   });
 }
 
+/* 簡單文字輸入 sheet；治理後台與商家後台共用。 */
+export function askText(message, {
+  title = '輸入',
+  placeholder = '',
+  value = '',
+  okText = '確定',
+  maxlength = 200,
+  multiline = false,
+  hint = '',
+} = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const inputHTML = multiline
+      ? `<textarea class="textarea" id="ask-text" maxlength="${maxlength}" rows="3" placeholder="${esc(placeholder)}">${esc(value)}</textarea>`
+      : `<input class="input" id="ask-text" maxlength="${maxlength}" value="${esc(value)}" placeholder="${esc(placeholder)}" />`;
+    openSheet({
+      title,
+      content: `<p class="small muted" style="margin:-4px 0 12px">${esc(message)}</p>
+        ${inputHTML}
+        ${hint ? `<p class="small faint" style="margin:6px 0 0">${esc(hint)}</p>` : ''}
+        <div class="row mt-16" style="gap:8px">
+          <button class="btn ghost grow" data-act="no" type="button">取消</button>
+          <button class="btn primary grow" data-act="yes" type="button">${esc(okText)}</button>
+        </div>`,
+      onMount(body, closeSheet) {
+        const input = body.querySelector('#ask-text');
+        const submit = () => {
+          if (settled) return;
+          const text = input.value.trim();
+          if (!text) { input.focus(); return; }
+          settled = true;
+          resolve(text);
+          closeSheet();
+        };
+        body.querySelector('[data-act="no"]').onclick = () => {
+          if (settled) return;
+          settled = true;
+          resolve(null);
+          closeSheet();
+        };
+        body.querySelector('[data-act="yes"]').onclick = submit;
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' && !multiline) {
+            event.preventDefault();
+            submit();
+          }
+        });
+      },
+      onClose() {
+        if (settled) return;
+        settled = true;
+        resolve(null);
+      },
+    });
+  });
+}
+
 export function copyText(text) {
   if (navigator.clipboard?.writeText) {
     return navigator.clipboard.writeText(text).then(() => true).catch(() => false);

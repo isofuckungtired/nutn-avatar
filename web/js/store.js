@@ -1,22 +1,49 @@
-/* 本機示範資料層 v2。以 localStorage 模擬 Firebase；之後可替換為 Firestore 實作。 */
+/* 資料層 v4：本機 localStorage + 可切換後端（Firebase adapter）。
+ *
+ * 預設不需要任何金鑰，所有功能都能在本機示範；填入 Firebase 設定後，
+ * 同一個 store 會同步到 users/{uid}，並提供雲端註冊／登入／上傳／下載。
+ * 內容治理、優惠券、核銷、名單與事件數據都在此集中處理。
+ */
 
 import { DEFAULT_AVATAR } from './avatar.js';
 import { DEFAULT_HOME, placeLabel } from './map.js';
 import {
   BADGES,
+  COUPONS,
   LEADERBOARD_BASE,
+  LEAD_STAGES,
+  MERCHANT_BASELINE,
   MISSIONS,
   SEED_USERS,
   categoryOf,
+  leadStageOf,
   pollOfDay,
   seedCheckins,
   seedEvents,
   seedNotifications,
   seedReports,
 } from './data.js';
+import { RATE_LIMITS, rateLimitStatus, scanText } from './moderation.js';
+import { roleCan } from './roles.js';
+import { APP_CONFIG } from './config.js';
+import {
+  backendError,
+  backendKind,
+  cloudConfigured,
+  cloudReady,
+  currentUser as cloudCurrentUser,
+  initBackend,
+  pullState as cloudPullState,
+  pushState as cloudPushState,
+  signIn as cloudSignIn,
+  signOut as cloudSignOut,
+  signUp as cloudSignUp,
+} from './backend/index.js';
 
-const STORAGE_KEY = 'nutn-avatar:web:v3';
-const LEGACY_KEYS = ['nutn-avatar:web:v2', 'nutn-avatar:web:v1'];
+const STORAGE_KEY = 'nutn-avatar:web:v4';
+const LEGACY_KEYS = ['nutn-avatar:web:v3', 'nutn-avatar:web:v2', 'nutn-avatar:web:v1'];
+const REPORT_ESCALATE_AT = 3;
+const ANALYTICS_CAP = 600;
 
 const uid = (prefix = 'n') =>
   (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`);
@@ -137,9 +164,13 @@ function freshPolls() {
   return { date: todayKey(), choice: null };
 }
 
+function freshAnalytics() {
+  return { events: [], sessions: { count: 1, firstAt: new Date().toISOString() } };
+}
+
 function freshState() {
   return {
-    version: 3,
+    version: 4,
     user: null,
     notes: seedNotes(),
     gameBest: 0,
@@ -152,17 +183,53 @@ function freshState() {
     reports: seedReports(),
     leads: [],
     seenBadges: [],
+    /* v4 治理 */
+    auditLog: [],
+    sanctions: [],
+    appeals: [],
+    /* v4 商業與數據 */
+    analytics: freshAnalytics(),
+    coupons: COUPONS.map((coupon) => ({ ...coupon })),
+    couponClaims: [],
+    redemptions: [],
+    roiSettings: {},
+    demoRole: 'student',
   };
 }
 
 let state = freshState();
 
-function persist() {
+/* 雲端狀態（不寫入 localStorage，避免把 uid 當成可公開資料） */
+const cloud = {
+  configured: false,
+  kind: 'local',
+  ready: false,
+  error: '',
+  user: null,
+  lastSyncAt: null,
+  syncing: false,
+};
+let initialized = false;
+let cloudTimer = null;
+let cloudStatusNote = '';
+
+function persistLocal() {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
     /* 私密模式或額度不足時，僅保留記憶體狀態 */
   }
+}
+
+function persist() {
+  persistLocal();
+  scheduleCloudSync();
+}
+
+function scheduleCloudSync() {
+  if (!cloud.user || cloud.kind !== 'firebase' || !cloud.ready) return;
+  if (cloudTimer) clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(() => { pushCloud({ silent: true }); }, 1200);
 }
 
 function normalizeUser(user) {
@@ -187,6 +254,7 @@ function normalizeNote(note) {
     category: 'info',
     tags: [],
     anonymous: false,
+    moderation: null,
     ...note,
     likedBy: Array.isArray(note.likedBy) ? note.likedBy : [],
     replies: Array.isArray(note.replies) ? note.replies : [],
@@ -194,9 +262,42 @@ function normalizeNote(note) {
   };
 }
 
-function hydrate(parsed) {
+function normalizeAnalytics(input) {
+  const events = (Array.isArray(input?.events) ? input.events : [])
+    .filter((event) => event && event.name && event.at)
+    .slice(-ANALYTICS_CAP);
+  return {
+    events,
+    sessions: input?.sessions && typeof input.sessions === 'object'
+      ? input.sessions
+      : { count: 1, firstAt: new Date().toISOString() },
+  };
+}
+
+function normalizeCoupon(coupon) {
+  return {
+    active: true,
+    quota: null,
+    description: '',
+    reward: '',
+    emoji: '🎟️',
+    ...coupon,
+    active: coupon.active !== false,
+  };
+}
+
+function normalizeClaim(claim) {
+  return {
+    status: 'claimed',
+    redeemedAt: null,
+    redemptionId: null,
+    ...claim,
+  };
+}
+
+export function hydrate(parsed) {
   state = {
-    version: 3,
+    version: 4,
     user: normalizeUser(parsed.user),
     notes: (Array.isArray(parsed.notes) ? parsed.notes : seedNotes()).map(normalizeNote),
     gameBest: Number(parsed.gameBest) || 0,
@@ -208,23 +309,35 @@ function hydrate(parsed) {
       .map((e) => ({ rsvpBy: [], ...e })),
     notifications: Array.isArray(parsed.notifications) ? parsed.notifications : seedNotifications(),
     reports: Array.isArray(parsed.reports) ? parsed.reports : seedReports(),
-    leads: Array.isArray(parsed.leads) ? parsed.leads : [],
+    leads: (Array.isArray(parsed.leads) ? parsed.leads : []).map((lead) => ({
+      stage: 'new',
+      ...lead,
+    })),
     seenBadges: Array.isArray(parsed.seenBadges) ? parsed.seenBadges : null,
+    auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
+    sanctions: Array.isArray(parsed.sanctions) ? parsed.sanctions : [],
+    appeals: Array.isArray(parsed.appeals) ? parsed.appeals : [],
+    analytics: normalizeAnalytics(parsed.analytics),
+    coupons: (Array.isArray(parsed.coupons) && parsed.coupons.length ? parsed.coupons : COUPONS)
+      .map(normalizeCoupon),
+    couponClaims: (Array.isArray(parsed.couponClaims) ? parsed.couponClaims : []).map(normalizeClaim),
+    redemptions: Array.isArray(parsed.redemptions) ? parsed.redemptions : [],
+    roiSettings: parsed.roiSettings && typeof parsed.roiSettings === 'object' ? parsed.roiSettings : {},
+    demoRole: ['student', 'moderator', 'merchant', 'admin'].includes(parsed.demoRole) ? parsed.demoRole : 'student',
   };
   if (!Array.isArray(state.seenBadges)) {
     state.seenBadges = badgesForUser().filter((badge) => badge.unlocked).map((badge) => badge.id);
   }
 }
 
-export function init() {
+function hydrateLocal() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && Array.isArray(parsed.notes)) {
         hydrate(parsed);
-        persist();
-        return;
+        return { source: 'v4' };
       }
     }
     for (const key of LEGACY_KEYS) {
@@ -233,16 +346,195 @@ export function init() {
       const parsed = JSON.parse(legacy);
       if (parsed && Array.isArray(parsed.notes)) {
         hydrate(parsed);
-        persist();
-        return;
+        return { source: key };
       }
     }
   } catch {
     state = freshState();
   }
+  return { source: 'fresh' };
 }
 
+function migrateSeenBadges() {
+  if (!Array.isArray(state.seenBadges)) {
+    state.seenBadges = badgesForUser().filter((badge) => badge.unlocked).map((badge) => badge.id);
+  }
+}
+
+export async function init() {
+  if (initialized) return { source: 'cached', ...cloudStatus() };
+  const localResult = hydrateLocal();
+  migrateSeenBadges();
+
+  const backend = await initBackend();
+  cloud.kind = backend.kind;
+  cloud.configured = cloudConfigured();
+  cloud.ready = cloudReady();
+  cloud.error = backendError() || '';
+
+  if (cloud.ready) {
+    const user = cloudCurrentUser();
+    if (user) {
+      cloud.user = user;
+      const remote = await cloudPullState(user.uid);
+      if (remote.ok && remote.state && Array.isArray(remote.state.notes)) {
+        hydrate({ ...remote.state, version: 4 });
+        cloudStatusNote = '已載入雲端資料';
+      } else if (remote.ok && !remote.state) {
+        await cloudPushState(user.uid, state);
+        cloud.lastSyncAt = new Date().toISOString();
+        cloudStatusNote = '已建立雲端備份';
+      } else if (!remote.ok) {
+        cloudStatusNote = remote.reason || '雲端讀取失敗，暫用本機資料';
+      }
+    }
+  }
+
+  initialized = true;
+  persist();
+  return { source: localResult.source, ...cloudStatus() };
+}
+
+
 export const getState = () => state;
+
+/* ---------- 後端狀態與示範角色 ---------- */
+
+function emitCloud() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('app:cloud', { detail: cloudStatus() }));
+  }
+}
+
+export function cloudStatus() {
+  return {
+    configured: cloudConfigured(),
+    kind: cloud.kind,
+    ready: cloud.ready,
+    error: cloud.error || backendError() || '',
+    user: cloud.user ? { ...cloud.user } : null,
+    lastSyncAt: cloud.lastSyncAt,
+    syncing: cloud.syncing,
+    note: cloudStatusNote,
+    demoMode: APP_CONFIG.demoMode,
+    version: APP_CONFIG.version,
+  };
+}
+
+export function currentDemoRole() {
+  return state.demoRole || 'student';
+}
+
+export function setDemoRole(roleId) {
+  if (!['student', 'moderator', 'merchant', 'admin'].includes(roleId)) return false;
+  state.demoRole = roleId;
+  addAudit('role_switch', { role: roleId }, { type: 'role', id: roleId });
+  trackEvent('role_switch', { role: roleId });
+  persist();
+  return true;
+}
+
+export async function signUpCloud({ email, password }) {
+  if (!cloud.configured) return { ok: false, reason: '尚未填入 Firebase 設定，目前是「本機示範模式」。' };
+  const result = await cloudSignUp({ email, password });
+  if (!result.ok) return result;
+  cloud.user = result.user;
+  cloud.ready = true;
+  cloud.error = '';
+  const localSnapshot = JSON.parse(JSON.stringify(state));
+  const remote = await cloudPullState(result.user.uid);
+  if (remote.ok && remote.state && Array.isArray(remote.state.notes)) {
+    hydrate(remote.state);
+    cloudStatusNote = '這個帳號已有雲端資料，已載入';
+  } else {
+    hydrate(localSnapshot);
+    const pushed = await cloudPushState(result.user.uid, state);
+    cloudStatusNote = pushed.ok ? '已把本機資料上傳成雲端備份' : (pushed.reason || '雲端上傳失敗');
+    if (pushed.ok) cloud.lastSyncAt = new Date().toISOString();
+  }
+  persistLocal();
+  trackEvent('auth_signup', { backend: 'firebase' });
+  emitCloud();
+  return { ok: true, user: cloud.user, status: cloudStatus() };
+}
+
+export async function signInCloud({ email, password }) {
+  if (!cloud.configured) return { ok: false, reason: '尚未填入 Firebase 設定，目前是「本機示範模式」。' };
+  const result = await cloudSignIn({ email, password });
+  if (!result.ok) return result;
+  cloud.user = result.user;
+  cloud.ready = true;
+  cloud.error = '';
+  const remote = await cloudPullState(result.user.uid);
+  let restored = false;
+  if (remote.ok && remote.state && Array.isArray(remote.state.notes)) {
+    hydrate(remote.state);
+    restored = true;
+    cloudStatusNote = '已下載雲端資料到此裝置';
+  } else if (remote.ok) {
+    const pushed = await cloudPushState(result.user.uid, state);
+    cloudStatusNote = pushed.ok ? '新帳號，已建立第一份雲端備份' : (pushed.reason || '雲端上傳失敗');
+    if (pushed.ok) cloud.lastSyncAt = new Date().toISOString();
+  } else {
+    cloudStatusNote = remote.reason || '雲端讀取失敗，暫用本機資料';
+  }
+  persistLocal();
+  trackEvent('auth_signin', { backend: 'firebase', restored });
+  emitCloud();
+  return { ok: true, user: cloud.user, restored, status: cloudStatus() };
+}
+
+export async function signOutCloud() {
+  const result = await cloudSignOut();
+  if (cloudTimer) { clearTimeout(cloudTimer); cloudTimer = null; }
+  cloud.user = null;
+  cloudStatusNote = result.ok ? '已登出雲端帳號，資料仍保留在本機' : (result.reason || '登出失敗');
+  trackEvent('auth_signout', {});
+  emitCloud();
+  return result;
+}
+
+export async function pushCloud({ silent = false } = {}) {
+  if (!cloud.user) return { ok: false, reason: '尚未登入雲端帳號' };
+  if (cloud.kind !== 'firebase') return { ok: false, reason: '目前是本機示範模式，沒有雲端可上傳' };
+  cloud.syncing = true;
+  emitCloud();
+  const result = await cloudPushState(cloud.user.uid, state);
+  cloud.syncing = false;
+  if (result.ok) {
+    cloud.lastSyncAt = new Date().toISOString();
+    cloud.error = '';
+    cloudStatusNote = '已上傳到雲端';
+  } else {
+    cloud.error = result.reason || '雲端上傳失敗';
+    cloudStatusNote = cloud.error;
+  }
+  if (!silent) trackEvent('cloud_push', { ok: result.ok });
+  emitCloud();
+  return result;
+}
+
+export async function pullCloud() {
+  if (!cloud.user) return { ok: false, reason: '尚未登入雲端帳號' };
+  if (cloud.kind !== 'firebase') return { ok: false, reason: '目前是本機示範模式，沒有雲端資料' };
+  const remote = await cloudPullState(cloud.user.uid);
+  if (!remote.ok) {
+    cloud.error = remote.reason || '雲端讀取失敗';
+    emitCloud();
+    return remote;
+  }
+  if (!remote.state || !Array.isArray(remote.state.notes)) {
+    return { ok: false, reason: '雲端還沒有資料，請先按「上傳」建立備份' };
+  }
+  hydrate(remote.state);
+  persistLocal();
+  cloud.lastSyncAt = new Date().toISOString();
+  cloudStatusNote = '已從雲端下載並覆蓋本機資料';
+  trackEvent('cloud_pull', { ok: true });
+  emitCloud();
+  return { ok: true, state };
+}
+
 
 export function isSchoolEmail(email) {
   return /^[\w.+-]+@(mail\.)?nutn\.edu\.tw$/i.test(String(email || '').trim());
@@ -464,6 +756,7 @@ export function votePoll(optionId) {
   state.polls.choice = optionId;
   persist();
   bumpMission('vote');
+  trackEvent('poll_vote', { optionId });
   addXp(3, '校園投票');
   return { ok: true, poll: dailyPoll(), xp: 3 };
 }
@@ -491,6 +784,7 @@ export function checkIn(spotId, statusId) {
     crowd.updatedAt = new Date().toISOString();
   }
   bumpMission('checkin');
+  trackEvent('checkin', { spotId, statusId });
   addXp(5, '校園簽到');
   const streak = streakCount();
   persist();
@@ -501,6 +795,44 @@ export function checkIn(spotId, statusId) {
     streak,
     todayCount: Object.keys(day).length,
   };
+}
+
+/* ---------- 內容治理輔助 ---------- */
+
+export function activeSanctionFor(userId = state.user?.id) {
+  if (!userId) return null;
+  return (state.sanctions || []).find((item) => item.userId === userId && item.active) || null;
+}
+
+export function isSuspended(userId = state.user?.id) {
+  return Boolean(activeSanctionFor(userId));
+}
+
+const RATE_EVENT_NAMES = {
+  note: ['note_create', 'note_review', 'note_blocked'],
+  reply: ['reply_create'],
+  report: ['report_create'],
+};
+
+function recentModerationTimes(kind) {
+  const names = RATE_EVENT_NAMES[kind] || [];
+  return (state.analytics?.events || [])
+    .filter((event) => names.includes(event.name))
+    .map((event) => event.at);
+}
+
+export function moderationStatus(kind = 'note') {
+  const rule = RATE_LIMITS[kind];
+  const status = rateLimitStatus(recentModerationTimes(kind), kind);
+  return { ...status, label: rule?.label || kind };
+}
+
+function suspensionMessage(sanction) {
+  const until = sanction?.until ? new Date(sanction.until) : null;
+  const suffix = until && Number.isFinite(until.getTime())
+    ? `（至 ${until.getFullYear()}/${until.getMonth() + 1}/${until.getDate()}）`
+    : '（待管理員解除）';
+  return `你的帳號目前暫停發言${suffix}：${sanction?.reason || '違反校園社群規範'}`;
 }
 
 /* ---------- 留言 ---------- */
@@ -532,7 +864,39 @@ export function normalizeTags(tags) {
 }
 
 export function addNote({ text, x, y, place, category = 'info', tags = [], anonymous = false }) {
-  if (!state.user) throw new Error('尚未登入');
+  if (!state.user) return { ok: false, reason: '請先登入' };
+
+  const sanction = activeSanctionFor(state.user.id);
+  if (sanction) {
+    return { ok: false, suspended: true, reason: suspensionMessage(sanction), sanction };
+  }
+
+  const rate = moderationStatus('note');
+  if (!rate.ok) {
+    const retry = rate.retryAt ? `請在 ${new Date(rate.retryAt).getHours()}:${String(new Date(rate.retryAt).getMinutes()).padStart(2, '0')} 後再試。` : '';
+    return {
+      ok: false,
+      rateLimited: true,
+      reason: `1 小時內最多發布 ${rate.max} 則留言，${retry}`,
+      retryAt: rate.retryAt,
+    };
+  }
+
+  const cleanText = String(text).trim();
+  const cleanTags = normalizeTags(tags);
+  const scan = scanText(`${cleanText} ${cleanTags.join(' ')}`);
+
+  if (scan.decision === 'block') {
+    addAudit('note_block', scan.summary || '內容違規', { type: 'note', id: null }, { flags: scan.flags.map((flag) => flag.id) });
+    trackEvent('note_blocked', { flags: scan.flags.map((flag) => flag.id) });
+    return {
+      ok: false,
+      blocked: true,
+      flags: scan.flags,
+      reason: `內容涉及「${scan.summary}」，已阻擋。請移除敏感個資或不當文字後再送出。`,
+    };
+  }
+
   const cat = categoryOf(category);
   const note = {
     id: uid('note'),
@@ -541,7 +905,7 @@ export function addNote({ text, x, y, place, category = 'info', tags = [], anony
       nickname: state.user.nickname,
       avatar: state.user.avatar,
     },
-    text: String(text).trim(),
+    text: cleanText,
     x,
     y,
     place: place || placeLabel(x, y),
@@ -550,21 +914,45 @@ export function addNote({ text, x, y, place, category = 'info', tags = [], anony
     replies: [],
     status: 'pending',
     category: cat.id === 'all' ? 'info' : cat.id,
-    tags: normalizeTags(tags),
+    tags: cleanTags,
     anonymous: Boolean(anonymous),
+    moderation: {
+      decision: scan.decision,
+      flags: scan.flags,
+      summary: scan.summary,
+      at: new Date().toISOString(),
+      source: 'auto',
+    },
   };
   state.notes.unshift(note);
   bumpMission('note');
+  addAudit('note_create', scan.decision === 'review' ? '新留言自動標記待審' : '新留言待審核', {
+    type: 'note',
+    id: note.id,
+  }, { flags: scan.flags.map((flag) => flag.id) });
+  trackEvent(scan.decision === 'review' ? 'note_review' : 'note_create', {
+    noteId: note.id,
+    flags: scan.flags.map((flag) => flag.id),
+  });
   persist();
   emitAchievements();
-  return note;
+  return { ok: true, note, review: scan.decision === 'review', flags: scan.flags };
 }
 
 export function approveNote(id) {
   const note = getNote(id);
-  if (!note) return;
+  if (!note) return false;
   note.status = 'approved';
+  note.moderation = {
+    ...(note.moderation || {}),
+    reviewedAt: new Date().toISOString(),
+    reviewedBy: state.user?.id || 'demo-admin',
+    decision: 'allow',
+  };
+  addAudit('note_approve', `通過留言：${note.text.slice(0, 24)}`, { type: 'note', id });
+  trackEvent('note_approve', { noteId: id });
   persist();
+  return true;
 }
 
 export function deleteNote(id) {
@@ -593,18 +981,48 @@ export function isLiked(note) {
 export function addReply(noteId, text) {
   const note = getNote(noteId);
   const user = state.user;
-  if (!note || !user || !String(text).trim()) return null;
+  if (!note || !user || !String(text).trim()) {
+    return { ok: false, reason: '找不到留言或內容為空' };
+  }
+
+  const sanction = activeSanctionFor(user.id);
+  if (sanction) return { ok: false, suspended: true, reason: suspensionMessage(sanction) };
+
+  const rate = moderationStatus('reply');
+  if (!rate.ok) {
+    return { ok: false, rateLimited: true, reason: `回覆太頻繁，1 小時內最多 ${rate.max} 則。` };
+  }
+
+  const cleanText = String(text).trim();
+  const scan = scanText(cleanText);
+  if (scan.decision === 'block') {
+    addAudit('reply_block', scan.summary || '回覆違規', { type: 'note', id: noteId }, { flags: scan.flags.map((flag) => flag.id) });
+    trackEvent('note_blocked', { flags: scan.flags.map((flag) => flag.id), kind: 'reply' });
+    return {
+      ok: false,
+      blocked: true,
+      flags: scan.flags,
+      reason: `回覆涉及「${scan.summary}」，請修改後再送出。`,
+    };
+  }
+
   const item = {
     id: uid('r'),
     author: { id: user.id, nickname: user.nickname, avatar: user.avatar },
-    text: String(text).trim(),
+    text: cleanText,
     createdAt: new Date().toISOString(),
+    status: scan.decision === 'review' ? 'pending' : 'approved',
+    moderation: scan.decision === 'review'
+      ? { decision: 'review', flags: scan.flags, summary: scan.summary, at: new Date().toISOString() }
+      : null,
   };
   note.replies.push(item);
   bumpMission('reply');
+  trackEvent('reply_create', { noteId, flags: scan.flags.map((flag) => flag.id) });
   persist();
-  return item;
+  return { ok: true, item, review: scan.decision === 'review', flags: scan.flags };
 }
+
 
 /* ---------- 收藏 ---------- */
 
@@ -657,6 +1075,7 @@ export function toggleEventRsvp(eventId) {
     ev.rsvpBy.push(user.id);
     ev.going = (ev.going || 0) + 1;
   }
+  trackEvent('rsvp', { eventId, going: idx < 0 });
   persist();
   return idx < 0;
 }
@@ -689,15 +1108,44 @@ export function markNotificationsRead() {
   persist();
 }
 
+/* ---------- 稽核紀錄 ---------- */
+
+export function addAudit(action, detail, target = {}, meta = {}) {
+  if (!Array.isArray(state.auditLog)) state.auditLog = [];
+  state.auditLog.unshift({
+    id: uid('log'),
+    at: new Date().toISOString(),
+    actorId: state.user?.id || 'system',
+    actorName: state.user?.nickname || '系統',
+    actorRole: state.demoRole || 'student',
+    action,
+    detail: String(detail || ''),
+    targetType: target.type || null,
+    targetId: target.id || null,
+    meta,
+  });
+  state.auditLog = state.auditLog.slice(0, 200);
+}
+
+export function auditLog(limit = 30) {
+  return (state.auditLog || []).slice(0, limit);
+}
+
 /* ---------- 檢舉 ---------- */
 
 export function reportNote(noteId, reason) {
   const user = state.user;
   const note = getNote(noteId);
   if (!user || !note) return { ok: false, reason: '找不到留言' };
+
+  const rate = moderationStatus('report');
+  if (!rate.ok) {
+    return { ok: false, rateLimited: true, reason: `檢舉太頻繁，1 小時內最多 ${rate.max} 次。` };
+  }
   if (state.reports.some((r) => r.noteId === noteId && r.by === user.id)) {
     return { ok: false, reason: '你已經檢舉過這則留言' };
   }
+
   state.reports.push({
     id: uid('rp'),
     noteId,
@@ -706,8 +1154,30 @@ export function reportNote(noteId, reason) {
     createdAt: new Date().toISOString(),
     resolved: false,
   });
+  trackEvent('report_create', { noteId });
+
+  const openReports = state.reports.filter((r) => r.noteId === noteId && !r.resolved);
+  let escalated = false;
+  if (openReports.length >= REPORT_ESCALATE_AT && note.status !== 'quarantined' && note.status !== 'rejected') {
+    note.status = 'quarantined';
+    note.moderation = {
+      ...(note.moderation || {}),
+      decision: 'quarantine',
+      quarantinedAt: new Date().toISOString(),
+      quarantineReason: `累積 ${openReports.length} 件檢舉，暫停公開`,
+    };
+    escalated = true;
+    addAudit('report_escalate', `累積 ${openReports.length} 件檢舉，留言自動隔離`, { type: 'note', id: noteId });
+    trackEvent('report_escalate', { noteId, reports: openReports.length });
+    notify({
+      emoji: '🛡️',
+      title: '檢舉已升級處理（示範）',
+      body: `一則留言累積 ${openReports.length} 件檢舉，已自動隔離並進入管理員佇列。`,
+    });
+  }
+
   persist();
-  return { ok: true };
+  return { ok: true, escalated };
 }
 
 /* ---------- 內容治理（示範後台） ---------- */
@@ -720,10 +1190,28 @@ export function rejectedNotes() {
   return state.notes.filter((note) => note.status === 'rejected');
 }
 
+export function quarantinedNotes() {
+  return state.notes.filter((note) => note.status === 'quarantined');
+}
+
+export function flaggedNotes() {
+  return state.notes.filter((note) => (note.moderation?.flags || []).length > 0);
+}
+
 export function reportsQueue() {
   return (state.reports || [])
     .filter((report) => !report.resolved)
     .map((report) => ({ ...report, note: getNote(report.noteId) || null }));
+}
+
+function closeReportsFor(noteId, action) {
+  (state.reports || []).forEach((report) => {
+    if (report.noteId === noteId && !report.resolved) {
+      report.resolved = true;
+      report.action = action;
+      report.resolvedAt = new Date().toISOString();
+    }
+  });
 }
 
 export function resolveReport(id, action = 'dismissed') {
@@ -732,21 +1220,57 @@ export function resolveReport(id, action = 'dismissed') {
   report.resolved = true;
   report.action = action;
   report.resolvedAt = new Date().toISOString();
+  addAudit('report_resolve', `檢舉結案：${action}`, { type: 'report', id });
   persist();
   return true;
 }
 
-export function rejectNote(id) {
+export function rejectNote(id, reason = '') {
   const note = getNote(id);
   if (!note) return false;
   note.status = 'rejected';
-  (state.reports || []).forEach((report) => {
-    if (report.noteId === id && !report.resolved) {
-      report.resolved = true;
-      report.action = 'rejected';
-      report.resolvedAt = new Date().toISOString();
-    }
-  });
+  note.moderation = {
+    ...(note.moderation || {}),
+    decision: 'reject',
+    reviewedAt: new Date().toISOString(),
+    reviewedBy: state.user?.id || 'demo-admin',
+    rejectReason: String(reason || '').slice(0, 120) || '未通過內容審核',
+  };
+  closeReportsFor(id, 'rejected');
+  addAudit('note_reject', `退回留言：${reason || '未填原因'}`, { type: 'note', id });
+  trackEvent('note_reject', { noteId: id });
+  persist();
+  return true;
+}
+
+export function quarantineNote(id, reason = '') {
+  const note = getNote(id);
+  if (!note) return false;
+  note.status = 'quarantined';
+  note.moderation = {
+    ...(note.moderation || {}),
+    decision: 'quarantine',
+    quarantinedAt: new Date().toISOString(),
+    quarantineReason: String(reason || '').slice(0, 120) || '管理員暫停公開',
+  };
+  addAudit('note_quarantine', `隔離留言：${reason || '未填原因'}`, { type: 'note', id });
+  trackEvent('note_quarantine', { noteId: id });
+  persist();
+  return true;
+}
+
+export function restoreNote(id) {
+  const note = getNote(id);
+  if (!note) return false;
+  note.status = 'approved';
+  note.moderation = {
+    ...(note.moderation || {}),
+    decision: 'allow',
+    reviewedAt: new Date().toISOString(),
+    reviewedBy: state.user?.id || 'demo-admin',
+  };
+  closeReportsFor(id, 'restored');
+  addAudit('note_restore', '恢復留言上架', { type: 'note', id });
   persist();
   return true;
 }
@@ -754,14 +1278,113 @@ export function rejectNote(id) {
 export function removeNote(id) {
   const note = getNote(id);
   if (!note) return false;
-  deleteNote(id);
-  (state.reports || []).forEach((report) => {
-    if (report.noteId === id && !report.resolved) {
-      report.resolved = true;
-      report.action = 'removed';
-      report.resolvedAt = new Date().toISOString();
-    }
+  closeReportsFor(id, 'removed');
+  state.notes = state.notes.filter((n) => n.id !== id);
+  addAudit('note_remove', `刪除留言：${note.text.slice(0, 24)}`, { type: 'note', id });
+  trackEvent('note_remove', { noteId: id });
+  persist();
+  return true;
+}
+
+/* ---------- 停權與申訴 ---------- */
+
+export function suspendUser(userId, { reason = '', days = 7, noteId = null } = {}) {
+  if (!userId) return { ok: false, reason: '找不到使用者' };
+  const until = days > 0 ? new Date(Date.now() + days * 86400000).toISOString() : null;
+  const sanction = {
+    id: uid('sn'),
+    userId,
+    noteId,
+    reason: String(reason || '違反校園社群規範').slice(0, 120),
+    createdAt: new Date().toISOString(),
+    until,
+    active: true,
+    by: state.user?.id || 'demo-admin',
+  };
+  state.sanctions.unshift(sanction);
+  addAudit('sanction_create', `暫停發言 ${days} 天：${sanction.reason}`, { type: 'user', id: userId }, { noteId });
+  trackEvent('sanction_create', { userId, days });
+  if (state.user?.id === userId) {
+    notify({
+      emoji: '⏸️',
+      title: '帳號暫時停止發言（示範）',
+      body: `${sanction.reason}。可到留言詳情提出申訴，或由管理員解除。`,
+    });
+  }
+  persist();
+  return { ok: true, sanction };
+}
+
+export function liftSanction(id) {
+  const sanction = (state.sanctions || []).find((item) => item.id === id);
+  if (!sanction) return false;
+  sanction.active = false;
+  sanction.liftedAt = new Date().toISOString();
+  addAudit('sanction_lift', '解除停權', { type: 'user', id: sanction.userId });
+  trackEvent('sanction_lift', { userId: sanction.userId });
+  persist();
+  return true;
+}
+
+export function sanctionsList() {
+  return (state.sanctions || []).slice();
+}
+
+export function createAppeal(noteId, reason) {
+  const user = state.user;
+  const note = getNote(noteId);
+  if (!user || !note) return { ok: false, reason: '找不到留言' };
+  if (note.author.id !== user.id) return { ok: false, reason: '只能針對自己的留言提出申訴' };
+  if (state.appeals.some((appeal) => appeal.noteId === noteId && appeal.status === 'pending')) {
+    return { ok: false, reason: '這則留言的申訴正在處理中' };
+  }
+  if (!['rejected', 'quarantined'].includes(note.status)) {
+    return { ok: false, reason: '只有被退回或隔離的留言可以申訴' };
+  }
+  const appeal = {
+    id: uid('ap'),
+    noteId,
+    userId: user.id,
+    reason: String(reason || '').trim().slice(0, 200) || '請重新審視這則留言',
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+    resolvedAt: null,
+    resolution: '',
+  };
+  state.appeals.unshift(appeal);
+  addAudit('appeal_create', `提出申訴：${appeal.reason}`, { type: 'note', id: noteId });
+  trackEvent('appeal_create', { noteId });
+  notify({
+    emoji: '📮',
+    title: '申訴已送出（示範）',
+    body: '管理員會重新檢視這則留言，結果會更新在留言詳情。',
   });
+  persist();
+  return { ok: true, appeal };
+}
+
+export function appealsQueue() {
+  return (state.appeals || []).map((appeal) => ({
+    ...appeal,
+    note: getNote(appeal.noteId) || null,
+  }));
+}
+
+export function appealFor(noteId) {
+  return (state.appeals || []).find((appeal) => appeal.noteId === noteId) || null;
+}
+
+export function resolveAppeal(id, action = 'rejected') {
+  const appeal = (state.appeals || []).find((item) => item.id === id);
+  if (!appeal || appeal.status !== 'pending') return false;
+  appeal.status = action === 'accepted' ? 'accepted' : 'rejected';
+  appeal.resolvedAt = new Date().toISOString();
+  appeal.resolution = action === 'accepted' ? '申訴成立，留言已恢復' : '申訴未成立';
+  if (action === 'accepted') {
+    restoreNote(appeal.noteId);
+  }
+  addAudit('appeal_resolve', appeal.resolution, { type: 'note', id: appeal.noteId });
+  trackEvent('appeal_resolve', { noteId: appeal.noteId, action });
   persist();
   return true;
 }
@@ -771,12 +1394,16 @@ export function adminStats() {
     pending: pendingNotes().length,
     reports: reportsQueue().length,
     rejected: rejectedNotes().length,
+    quarantined: quarantinedNotes().length,
+    flagged: flaggedNotes().length,
+    appeals: appealsQueue().filter((appeal) => appeal.status === 'pending').length,
+    suspended: (state.sanctions || []).filter((item) => item.active).length,
     leads: (state.leads || []).length,
     notes: state.notes.length,
   };
 }
 
-/* ---------- 合作洽詢（示範） ---------- */
+/* ---------- 合作洽詢與名單流程（示範） ---------- */
 
 export function addLead({ brand, contact, goal = '', packageId = '' }) {
   const cleanBrand = String(brand || '').trim().slice(0, 60);
@@ -788,9 +1415,14 @@ export function addLead({ brand, contact, goal = '', packageId = '' }) {
     contact: cleanContact,
     goal: String(goal || '').trim().slice(0, 200),
     packageId,
+    stage: 'new',
+    stageNote: '',
     createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
   };
   state.leads.unshift(lead);
+  addAudit('lead_create', `新合作洽詢：${cleanBrand}`, { type: 'lead', id: lead.id });
+  trackEvent('lead_create', { packageId });
   notify({
     emoji: '🤝',
     title: '新的合作洽詢（示範）',
@@ -802,6 +1434,395 @@ export function addLead({ brand, contact, goal = '', packageId = '' }) {
 
 export function leads() {
   return (state.leads || []).slice();
+}
+
+export function leadFunnel() {
+  return LEAD_STAGES.map((stage) => ({
+    ...stage,
+    count: (state.leads || []).filter((lead) => (lead.stage || 'new') === stage.id).length,
+  }));
+}
+
+export function updateLeadStage(id, stage, stageNote = '') {
+  const lead = (state.leads || []).find((item) => item.id === id);
+  if (!lead || !['new', 'contacted', 'proposal', 'won', 'lost'].includes(stage)) return false;
+  lead.stage = stage;
+  lead.stageNote = String(stageNote || '').slice(0, 160);
+  lead.updatedAt = new Date().toISOString();
+  addAudit('lead_stage', `${lead.brand} → ${leadStageOf(stage).label}`, { type: 'lead', id });
+  trackEvent('lead_stage', { stage });
+  persist();
+  return true;
+}
+
+
+/* ---------- 本機事件與可驗證數據 ---------- */
+
+export function trackEvent(name, meta = {}) {
+  if (!name) return null;
+  if (!state.analytics) state.analytics = freshAnalytics();
+  const event = {
+    id: uid('ev'),
+    name,
+    at: new Date().toISOString(),
+    meta: meta && typeof meta === 'object' ? meta : {},
+  };
+  state.analytics.events.push(event);
+  if (state.analytics.events.length > ANALYTICS_CAP) {
+    state.analytics.events = state.analytics.events.slice(-ANALYTICS_CAP);
+  }
+  state.analytics.sessions = state.analytics.sessions || { count: 1 };
+  state.analytics.sessions.lastAt = event.at;
+  /* 事件本身只寫本機，避免每個頁面瀏覽都觸發雲端上傳。 */
+  persistLocal();
+  return event;
+}
+
+function dayKeyOf(iso) {
+  const d = new Date(iso);
+  return Number.isFinite(d.getTime()) ? dateKey(d) : '';
+}
+
+export function analyticsEvents(limit = 50) {
+  const events = state.analytics?.events || [];
+  return events.slice(-limit).reverse();
+}
+
+export function eventCount(name) {
+  return (state.analytics?.events || []).filter((event) => event.name === name).length;
+}
+
+export function analyticsSummary(days = 7) {
+  const safeDays = Math.min(30, Math.max(1, Math.round(Number(days) || 7)));
+  const since = Date.now() - safeDays * 86400000;
+  const all = state.analytics?.events || [];
+  const recent = all.filter((event) => new Date(event.at).getTime() >= since);
+  const counts = {};
+  recent.forEach((event) => { counts[event.name] = (counts[event.name] || 0) + 1; });
+
+  const daily = [];
+  for (let i = safeDays - 1; i >= 0; i -= 1) {
+    const d = new Date();
+    d.setHours(12, 0, 0, 0);
+    d.setDate(d.getDate() - i);
+    daily.push({ date: dateKey(d), label: `${d.getMonth() + 1}/${d.getDate()}`, count: 0, claims: 0, redemptions: 0 });
+  }
+  const byDate = Object.fromEntries(daily.map((row) => [row.date, row]));
+  recent.forEach((event) => {
+    const row = byDate[dayKeyOf(event.at)];
+    if (!row) return;
+    row.count += 1;
+    if (event.name === 'coupon_claim') row.claims += 1;
+    if (event.name === 'coupon_redeem') row.redemptions += 1;
+  });
+
+  const claims = state.couponClaims || [];
+  const redemptions = state.redemptions || [];
+  const views = eventCount('coupon_view');
+  const maxDaily = Math.max(1, ...daily.map((row) => row.count));
+
+  return {
+    days: safeDays,
+    total: recent.length,
+    counts,
+    daily,
+    maxDaily,
+    today: recent.filter((event) => dayKeyOf(event.at) === todayKey()).length,
+    lastAt: all.length ? all[all.length - 1].at : null,
+    funnel: {
+      views,
+      claims: claims.length,
+      redemptions: redemptions.length,
+      claimRate: views ? Math.round((claims.length / views) * 100) : 0,
+      redeemRate: claims.length ? Math.round((redemptions.length / claims.length) * 100) : 0,
+    },
+    sessions: state.analytics?.sessions || { count: 0 },
+  };
+}
+
+/* ---------- 優惠券與商業閉環 ---------- */
+
+function commerceAllowed() {
+  return roleCan(currentDemoRole(), 'commerce');
+}
+
+function claimCodeFor(coupon) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 4; i += 1) {
+    suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  const base = String(coupon.code || 'NUTN').toUpperCase().replace(/\s+/g, '-');
+  return `${base}-${suffix}`;
+}
+
+export function couponById(id) {
+  return (state.coupons || []).find((coupon) => coupon.id === id) || null;
+}
+
+export function couponsFor(sponsorId) {
+  return (state.coupons || []).filter((coupon) => !sponsorId || coupon.sponsorId === sponsorId);
+}
+
+export function activeCoupons() {
+  return (state.coupons || []).filter((coupon) => coupon.active);
+}
+
+export function couponClaimCount(couponId) {
+  return (state.couponClaims || []).filter((claim) => claim.couponId === couponId).length;
+}
+
+export function couponStats(couponId) {
+  const coupon = couponById(couponId);
+  if (!coupon) return null;
+  const claims = (state.couponClaims || []).filter((claim) => claim.couponId === couponId);
+  const redeemed = claims.filter((claim) => claim.status === 'redeemed').length;
+  const quota = Number(coupon.quota) || 0;
+  return {
+    claims: claims.length,
+    redeemed,
+    remaining: quota ? Math.max(0, quota - claims.length) : null,
+    quota: quota || null,
+  };
+}
+
+export function claimCoupon(couponId) {
+  const user = state.user;
+  const coupon = couponById(couponId);
+  if (!user) return { ok: false, reason: '請先登入' };
+  if (!coupon) return { ok: false, reason: '找不到這張優惠券' };
+  if (!coupon.active) return { ok: false, reason: '這張優惠券已停用' };
+
+  const existing = (state.couponClaims || []).find(
+    (claim) => claim.couponId === couponId && claim.userId === user.id && claim.status !== 'expired',
+  );
+  if (existing) {
+    return {
+      ok: false,
+      already: true,
+      reason: existing.status === 'redeemed' ? '你已經使用過這張優惠券' : '你已經領取過這張優惠券',
+      claim: existing,
+    };
+  }
+
+  const stats = couponStats(couponId);
+  if (stats?.remaining === 0) return { ok: false, reason: '這張優惠券已領取完畢' };
+
+  const claim = {
+    id: uid('cl'),
+    couponId,
+    sponsorId: coupon.sponsorId,
+    userId: user.id,
+    userName: user.nickname,
+    couponTitle: coupon.title,
+    reward: coupon.reward,
+    code: claimCodeFor(coupon),
+    claimedAt: new Date().toISOString(),
+    status: 'claimed',
+    redeemedAt: null,
+    redemptionId: null,
+  };
+  state.couponClaims.unshift(claim);
+  trackEvent('coupon_claim', { couponId, sponsorId: coupon.sponsorId });
+  addAudit('coupon_claim', `領取優惠券：${coupon.title}`, { type: 'coupon', id: couponId });
+  notify({
+    emoji: coupon.emoji || '🎟️',
+    title: `已領取「${coupon.title}」`,
+    body: '到店出示「我的優惠券」中的核銷碼，由店家確認後完成折抵。',
+  });
+  persist();
+  return { ok: true, claim };
+}
+
+export function myCouponClaims() {
+  const userId = state.user?.id;
+  if (!userId) return [];
+  return (state.couponClaims || [])
+    .filter((claim) => claim.userId === userId)
+    .map((claim) => ({
+      ...claim,
+      coupon: couponById(claim.couponId),
+    }))
+    .sort((a, b) => new Date(b.claimedAt) - new Date(a.claimedAt));
+}
+
+export function couponClaimByCode(code) {
+  const value = String(code || '').trim().toLowerCase();
+  if (!value) return null;
+  const exact = (state.couponClaims || []).find((claim) => claim.code.toLowerCase() === value);
+  if (exact) return exact;
+  /* 容錯：若輸入的是活動代碼，且該券只有一筆未核銷紀錄，就直接對應。 */
+  const coupon = (state.coupons || []).find((item) => String(item.code).toLowerCase() === value);
+  if (!coupon) return null;
+  const open = (state.couponClaims || []).filter(
+    (claim) => claim.couponId === coupon.id && claim.status === 'claimed',
+  );
+  return open.length === 1 ? open[0] : null;
+}
+
+export function redeemCoupon(code, { amount = 0, sponsorId = null } = {}) {
+  if (!commerceAllowed()) {
+    return { ok: false, permission: true, reason: '目前示範身分沒有核銷權限，請切換為合作商家或平台管理員。' };
+  }
+  const claim = couponClaimByCode(code);
+  if (!claim) return { ok: false, reason: '找不到這個核銷碼，請確認是否輸入完整。' };
+  if (sponsorId && claim.sponsorId !== sponsorId && currentDemoRole() !== 'admin') {
+    return { ok: false, reason: '這張優惠券不屬於目前選擇的商家。' };
+  }
+  if (claim.status === 'redeemed') return { ok: false, reason: '這張優惠券已經核銷過了。', claim };
+  if (claim.status !== 'claimed') return { ok: false, reason: '這張優惠券目前無法核銷。' };
+
+  const coupon = couponById(claim.couponId);
+  const cleanAmount = Math.max(0, Math.round(Number(amount) || 0));
+  const redemption = {
+    id: uid('rd'),
+    claimId: claim.id,
+    couponId: claim.couponId,
+    couponTitle: coupon?.title || claim.couponTitle || '優惠券',
+    sponsorId: claim.sponsorId,
+    userId: claim.userId,
+    userName: claim.userName,
+    code: claim.code,
+    amount: cleanAmount,
+    at: new Date().toISOString(),
+    by: state.user?.id || 'demo-merchant',
+  };
+  claim.status = 'redeemed';
+  claim.redeemedAt = redemption.at;
+  claim.redemptionId = redemption.id;
+  state.redemptions.unshift(redemption);
+  trackEvent('coupon_redeem', { couponId: claim.couponId, sponsorId: claim.sponsorId, amount: cleanAmount });
+  addAudit('coupon_redeem', `核銷 ${redemption.couponTitle}（NT$${cleanAmount}）`, { type: 'coupon', id: claim.couponId });
+  notify({
+    emoji: '✅',
+    title: `優惠券已核銷：${redemption.couponTitle}`,
+    body: `核銷碼 ${claim.code} · 金額 NT$${cleanAmount}。此紀錄可用於商家成效報表。`,
+  });
+  persist();
+  return { ok: true, claim, redemption };
+}
+
+export function couponMetrics(couponId) {
+  const claims = (state.couponClaims || []).filter((claim) => claim.couponId === couponId);
+  const redemptions = (state.redemptions || []).filter((redemption) => redemption.couponId === couponId);
+  return {
+    claims: claims.length,
+    redemptions: redemptions.length,
+    revenue: redemptions.reduce((sum, item) => sum + (Number(item.amount) || 0), 0),
+  };
+}
+
+export function merchantMetrics(sponsorId) {
+  const baseline = MERCHANT_BASELINE[sponsorId] || { views: 0, claims: 0, redemptions: 0, revenue: 0 };
+  const views = (state.analytics?.events || []).filter(
+    (event) => event.name === 'coupon_view' && event.meta?.sponsorId === sponsorId,
+  ).length;
+  const claims = (state.couponClaims || []).filter((claim) => claim.sponsorId === sponsorId);
+  const redemptions = (state.redemptions || []).filter((redemption) => redemption.sponsorId === sponsorId);
+  const liveRevenue = redemptions.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+  const roi = getRoiSettings(sponsorId);
+  return {
+    baseline,
+    live: {
+      views,
+      claims: claims.length,
+      redemptions: redemptions.length,
+      revenue: liveRevenue,
+      claimRate: views ? Math.round((claims.length / views) * 100) : 0,
+      redeemRate: claims.length ? Math.round((redemptions.length / claims.length) * 100) : 0,
+    },
+    roi,
+    coupons: couponsFor(sponsorId),
+    claims,
+    redemptions,
+  };
+}
+
+export function merchantCouponList(sponsorId) {
+  return couponsFor(sponsorId).map((coupon) => ({
+    ...coupon,
+    stats: couponStats(coupon.id),
+    metrics: couponMetrics(coupon.id),
+  }));
+}
+
+export function createCoupon({ sponsorId, title, description = '', reward = '', code, quota = 100, emoji = '🎟️' }) {
+  if (!commerceAllowed()) {
+    return { ok: false, permission: true, reason: '目前示範身分沒有建立優惠券的權限。' };
+  }
+  const cleanTitle = String(title || '').trim().slice(0, 40);
+  const cleanCode = String(code || '').trim().toUpperCase().replace(/\s+/g, '-').slice(0, 32);
+  if (!sponsorId) return { ok: false, reason: '請選擇商家' };
+  if (!cleanTitle) return { ok: false, reason: '請填寫優惠名稱' };
+  if (!cleanCode) return { ok: false, reason: '請填寫核銷代碼' };
+  if ((state.coupons || []).some((coupon) => String(coupon.code).toUpperCase() === cleanCode)) {
+    return { ok: false, reason: '這個核銷代碼已經有人使用' };
+  }
+  const coupon = {
+    id: uid('cp'),
+    sponsorId,
+    title: cleanTitle,
+    description: String(description || '').trim().slice(0, 160),
+    reward: String(reward || cleanTitle).trim().slice(0, 40),
+    code: cleanCode,
+    emoji,
+    quota: Math.min(9999, Math.max(1, Math.round(Number(quota) || 100))),
+    active: true,
+    createdAt: new Date().toISOString(),
+    demo: true,
+  };
+  state.coupons.unshift(coupon);
+  addAudit('coupon_create', `建立優惠券：${cleanTitle}`, { type: 'coupon', id: coupon.id });
+  trackEvent('coupon_create', { sponsorId });
+  persist();
+  return { ok: true, coupon };
+}
+
+export function toggleCoupon(id) {
+  if (!commerceAllowed()) return { ok: false, permission: true, reason: '目前示範身分沒有管理優惠券的權限。' };
+  const coupon = couponById(id);
+  if (!coupon) return { ok: false, reason: '找不到優惠券' };
+  coupon.active = !coupon.active;
+  addAudit(coupon.active ? 'coupon_enable' : 'coupon_disable', `${coupon.active ? '啟用' : '停用'}優惠券：${coupon.title}`, { type: 'coupon', id });
+  trackEvent(coupon.active ? 'coupon_enable' : 'coupon_disable', { sponsorId: coupon.sponsorId });
+  persist();
+  return { ok: true, coupon };
+}
+
+export function getRoiSettings(sponsorId) {
+  const saved = state.roiSettings?.[sponsorId] || {};
+  return {
+    budget: Math.min(30000, Math.max(1500, Number(saved.budget) || 5000)),
+    ticket: Math.min(5000, Math.max(30, Number(saved.ticket) || 180)),
+    rate: Math.min(40, Math.max(1, Number(saved.rate) || 6)),
+  };
+}
+
+export function saveRoiSettings(sponsorId, patch) {
+  if (!sponsorId) return null;
+  if (!state.roiSettings) state.roiSettings = {};
+  const current = getRoiSettings(sponsorId);
+  const next = {
+    budget: Math.min(30000, Math.max(1500, Number(patch.budget) || current.budget)),
+    ticket: Math.min(5000, Math.max(30, Number(patch.ticket) || current.ticket)),
+    rate: Math.min(40, Math.max(1, Number(patch.rate) || current.rate)),
+  };
+  state.roiSettings[sponsorId] = next;
+  addAudit('roi_save', `更新 ROI 參數：預算 NT$${next.budget}`, { type: 'sponsor', id: sponsorId });
+  persist();
+  return next;
+}
+
+export function redemptionsFor(sponsorId) {
+  return (state.redemptions || [])
+    .filter((redemption) => !sponsorId || redemption.sponsorId === sponsorId)
+    .slice();
+}
+
+export function claimsForSponsor(sponsorId) {
+  return (state.couponClaims || [])
+    .filter((claim) => !sponsorId || claim.sponsorId === sponsorId)
+    .slice();
 }
 
 /* ---------- 排行與徽章 ---------- */

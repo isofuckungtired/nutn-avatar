@@ -1,4 +1,5 @@
 import { getState, init } from './store.js';
+import { initAnalytics } from './analytics.js';
 import { renderOnboarding } from './views/onboarding.js';
 import { renderExplore } from './views/explore.js';
 import { renderAR } from './views/ar.js';
@@ -10,6 +11,7 @@ import { renderGame } from './views/game.js';
 import { renderMissions } from './views/missions.js';
 import { renderPartners } from './views/partners.js';
 import { renderAdmin } from './views/admin.js';
+import { renderMerchant } from './views/merchant.js';
 import { initPWA } from './pwa.js';
 import { initCelebrations } from './celebrate.js';
 import { closeAllSheets } from './ui.js';
@@ -26,6 +28,7 @@ const TAB_OF_ROUTE = {
   profile: 'profile',
   missions: 'profile',
   admin: 'profile',
+  merchant: 'profile',
   partners: 'explore',
   game: 'explore',
   note: 'explore',
@@ -93,6 +96,9 @@ function render({ scroll = false } = {}) {
     case 'admin':
       result = renderAdmin(app);
       break;
+    case 'merchant':
+      result = renderMerchant(app);
+      break;
     case 'partners':
       result = renderPartners(app);
       break;
@@ -110,27 +116,40 @@ function render({ scroll = false } = {}) {
   lastPath = raw;
 }
 
-init();
-initCelebrations();
-initPWA();
+function bindGlobalEvents() {
+  window.addEventListener('hashchange', () => {
+    closeAllSheets();
+    render({ scroll: true });
+  });
+  window.addEventListener('app:refresh', () => render({ scroll: false }));
 
-if (!location.hash) {
-  history.replaceState(null, '', `${location.pathname}${location.search}#/explore`);
+  /* 手機觸覺回饋：只在實際可點的元件上給極短震動。 */
+  document.addEventListener('click', (event) => {
+    const target = event.target?.closest?.('button, a, [role="button"]');
+    if (target && !target.hasAttribute('disabled')) haptic(6);
+  }, { passive: true });
 }
 
-window.addEventListener('hashchange', () => {
-  closeAllSheets();
-  render({ scroll: true });
-});
-window.addEventListener('app:refresh', () => render({ scroll: false }));
+async function boot() {
+  try {
+    await init();
+  } catch (err) {
+    console.warn('[app] 初始化失敗，使用記憶體示範資料：', err?.message || err);
+  }
 
-/* 手機觸覺回饋：只在實際可點的元件上給極短震動。 */
-document.addEventListener('click', (event) => {
-  const target = event.target?.closest?.('button, a, [role="button"]');
-  if (target && !target.hasAttribute('disabled')) haptic(6);
-}, { passive: true });
+  initCelebrations();
+  initPWA();
 
-render();
+  if (!location.hash) {
+    history.replaceState(null, '', `${location.pathname}${location.search}#/explore`);
+  }
 
-// 方便除錯：在 console 查看目前示範資料
-window.NUTNAvatar = { getState };
+  initAnalytics();
+  bindGlobalEvents();
+  render();
+
+  /* 方便除錯：在 console 查看目前示範資料 */
+  window.NUTNAvatar = { getState };
+}
+
+boot();

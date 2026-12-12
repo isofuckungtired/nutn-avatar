@@ -3,8 +3,12 @@ import { displayAuthor, noteCardHTML } from '../note-card.js';
 import { distanceMeters, distanceUnits } from '../map.js';
 import { openShareCard } from '../share-card.js';
 import {
+  activeSanctionFor,
   addReply,
+  appealFor,
   approveNote,
+  createAppeal,
+  currentDemoRole,
   deleteNote,
   getNote,
   getState,
@@ -40,6 +44,11 @@ export function renderNote(root, id) {
   const mine = note.author.id === user.id;
   const rejected = note.status === 'rejected';
   const pending = note.status === 'pending';
+  const quarantined = note.status === 'quarantined';
+  const appeal = appealFor(note.id);
+  const sanction = activeSanctionFor(user.id);
+  const canModerate = ['moderator', 'admin'].includes(currentDemoRole());
+  const flags = Array.isArray(note.moderation?.flags) ? note.moderation.flags : [];
   const author = displayAuthor(note);
   const category = categoryOf(note.category);
   const tags = Array.isArray(note.tags) ? note.tags : [];
@@ -58,19 +67,40 @@ export function renderNote(root, id) {
       <button class="icon-btn" id="back" type="button" aria-label="返回">←</button>
     </header>
 
-    ${rejected ? `<div class="zone-info bad" style="margin-bottom:12px;align-items:center">
+    ${sanction ? `<div class="zone-info bad" style="margin-bottom:12px;align-items:center">
+      <span class="ico">⏸️</span>
+      <span class="grow"><b>帳號暫時停止發言</b>：${esc(sanction.reason)}。你仍可以瀏覽與申訴。</span>
+    </div>` : ''}
+
+    ${rejected ? `<div class="zone-info bad" style="margin-bottom:12px;align-items:flex-start">
       <span class="ico">🚫</span>
-      <span class="grow"><b>未通過審核</b>：這則留言不會公開，只有你看得到。你可以刪除後重新編輯再送出。</span>
-      ${mine ? '<button class="btn small soft" id="approve" type="button">模擬恢復上架</button>' : ''}
+      <span class="grow"><b>未通過審核</b>：這則留言不會公開，只有你看得到。${note.moderation?.rejectReason ? `原因：${esc(note.moderation.rejectReason)}。` : ''}${mine ? '<br/>你可以提出申訴，或刪除後重新編輯再送出。' : ''}</span>
     </div>` : ''}
 
-    ${pending ? `<div class="zone-info warn" style="margin-bottom:12px;align-items:center">
+    ${quarantined ? `<div class="zone-info warn" style="margin-bottom:12px;align-items:flex-start">
+      <span class="ico">🧊</span>
+      <span class="grow"><b>已暫時隔離</b>：${esc(note.moderation?.quarantineReason || '這則留言正在重新審核，暫時不對其他人公開。')}${mine ? ' 你可以提出申訴。' : ''}</span>
+    </div>` : ''}
+
+    ${pending ? `<div class="zone-info warn" style="margin-bottom:12px;align-items:flex-start">
       <span class="ico">🕓</span>
-      <span class="grow"><b>審核中</b>：目前只有你看得到這則留言。通過後會出現在地圖與 AR。</span>
-      ${mine ? '<button class="btn small soft" id="approve" type="button">模擬審核通過</button>' : ''}
+      <span class="grow"><b>審核中</b>：目前只有${mine ? '你' : '管理員'}看得到這則留言。通過後會出現在地圖與 AR。${flags.length ? `<br/>自動標記：${flags.map((flag) => esc(flag.label)).join('、')}` : ''}</span>
+      ${mine
+        ? (canModerate
+          ? '<button class="btn small soft" id="approve" type="button">審核通過</button>'
+          : '<a class="btn small ghost" href="#/admin">切換管理員審核</a>')
+        : ''}
+    </span></div>` : ''}
+
+    ${flags.length ? `<div class="card mod-flags-card">
+      <div class="row"><span class="badge warn">🛡️ 內容安全標記</span><span class="small faint grow">${note.moderation?.source === 'auto' ? '自動規則命中' : '人工標記'}</span></div>
+      <div class="mod-flags">
+        ${flags.map((flag) => `<span class="mod-flag sev-${flag.severity || 1}"><b>${esc(flag.label)}</b><i>${esc(flag.detail || '')}</i></span>`).join('')}
+      </div>
+      <p class="small faint" style="margin:0">標記不代表違規成立；管理員會依情境與申訴結果處理。</p>
     </div>` : ''}
 
-    <article class="card detail-card ${rejected ? 'is-rejected' : ''}">
+    <article class="card detail-card ${rejected ? 'is-rejected' : quarantined ? 'is-quarantined' : ''}">
       <div class="note-head">
         ${avatarHTML(author.avatar, 46)}
         <div class="note-who">
@@ -80,7 +110,7 @@ export function renderNote(root, id) {
           </div>
           <div class="note-time">${timeAgo(note.createdAt)} · 📍 ${esc(note.place)}</div>
         </div>
-        <span class="badge ${rejected ? 'danger' : pending ? 'warn' : 'ok'}">${rejected ? '未通過' : pending ? '審核中' : '已發布'}</span>
+        <span class="badge ${rejected ? 'danger' : quarantined ? 'warn' : pending ? 'warn' : 'ok'}">${rejected ? '未通過' : quarantined ? '已隔離' : pending ? '審核中' : '已發布'}</span>
       </div>
 
       <div class="tag-row">
@@ -101,6 +131,19 @@ export function renderNote(root, id) {
         <button class="btn small ghost" id="report" type="button">🚩 檢舉</button>
       </div>
     </article>
+
+    ${mine && (rejected || quarantined) ? `<div class="section-head"><h2>內容申訴</h2><span class="hint">由管理員重新檢視</span></div>
+      <div class="card appeal-card">
+        ${appeal
+          ? `<div class="row"><span class="badge ${appeal.status === 'pending' ? 'warn' : appeal.status === 'accepted' ? 'ok' : 'danger'}">${
+            appeal.status === 'pending' ? '申訴處理中' : appeal.status === 'accepted' ? '申訴成立' : '申訴未成立'
+          }</span><span class="small faint grow">${timeAgo(appeal.createdAt)}</span></div>
+             <p class="small muted" style="margin:8px 0 0">${esc(appeal.reason)}</p>
+             ${appeal.resolution ? `<p class="small faint" style="margin:4px 0 0">${esc(appeal.resolution)}</p>` : ''}`
+          : `<p class="small muted" style="margin:0 0 10px">如果你認為這是誤判，可以說明原因。示範版會把申訴送進治理後台，由管理員決定恢復或維持。</p>
+             <textarea class="textarea" id="appeal-reason" maxlength="200" rows="3" placeholder="例：這是校內公開活動資訊，沒有廣告或個資…"></textarea>
+             <button class="btn soft block mt-12" id="appeal-submit" type="button">提出申訴</button>`}
+      </div>` : ''}
 
     ${nearby.length ? `<div class="section-head"><h2>同地點的留言</h2><span class="hint">順路看看吧</span></div>
       <div class="note-list" id="nearby-list">
@@ -124,11 +167,12 @@ export function renderNote(root, id) {
 
   const replyList = root.querySelector('#replies');
   const paintReplies = () => {
-    replyList.innerHTML = note.replies.length
-      ? note.replies.map((r) => `<div class="reply">
+    const list = note.replies.filter((r) => r.status !== 'pending' || r.author.id === user.id || canModerate);
+    replyList.innerHTML = list.length
+      ? list.map((r) => `<div class="reply">
           ${avatarHTML(r.author.avatar, 32)}
           <div class="who">
-            <div><b>${esc(r.author.nickname)}</b><span>${timeAgo(r.createdAt)}</span></div>
+            <div><b>${esc(r.author.nickname)}</b><span>${timeAgo(r.createdAt)}</span>${r.status === 'pending' ? '<span class="badge warn" style="margin-left:6px">待審</span>' : ''}</div>
             <p>${esc(r.text)}</p>
           </div>
         </div>`).join('')
@@ -189,11 +233,26 @@ export function renderNote(root, id) {
     const input = root.querySelector('#reply-input');
     const text = input.value.trim();
     if (!text) { input.focus(); return; }
-    addReply(note.id, text);
+    const result = addReply(note.id, text);
+    if (!result.ok) {
+      toast(result.reason, 'warn', 3600);
+      return;
+    }
     input.value = '';
-    toast('已送出回覆 · 任務進度 +1', 'ok', 1800);
+    toast(result.review ? '回覆已送出，含敏感內容將優先人工審核' : '已送出回覆 · 任務進度 +1', result.review ? 'warn' : 'ok', 2600);
     refresh();
   });
+
+  const appealBtn = root.querySelector('#appeal-submit');
+  if (appealBtn) {
+    appealBtn.onclick = () => {
+      const input = root.querySelector('#appeal-reason');
+      const result = createAppeal(note.id, input.value.trim());
+      if (!result.ok) { toast(result.reason, 'warn'); return; }
+      toast('申訴已送出，管理員會重新檢視', 'ok');
+      refresh();
+    };
+  }
 
   const approve = root.querySelector('#approve');
   if (approve) {

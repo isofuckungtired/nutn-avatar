@@ -1,11 +1,11 @@
 import { CATEGORIES } from '../data.js';
-import { addNote, getState } from '../store.js';
+import { activeSanctionFor, addNote, getState, moderationStatus } from '../store.js';
+import { scanText, flagLabel } from '../moderation.js';
 import { isBlocked, placeLabel, renderMapSVG } from '../map.js';
 import { esc, toast } from '../ui.js';
 
 const EMOJIS = ['😀', '🔥', '📚', '🍜', '🎉', '❤️', '👀', '🙏'];
 const QUICK_TAGS = ['揪團', '失物', '期末考', '免費', '推薦', '校狗'];
-const BLOCKED_WORDS = ['幹你', '去死', '裸照', '毒品', '代寫作業', '借錢', '詐騙'];
 
 function insertAtCursor(el, text) {
   const start = el.selectionStart ?? el.value.length;
@@ -28,6 +28,8 @@ export function renderCompose(root) {
   let category = 'info';
   let anonymous = false;
   const quickTags = new Set();
+  const sanction = activeSanctionFor(state.user.id);
+  const noteRate = moderationStatus('note');
 
   root.innerHTML = `<section class="view">
     <header class="appbar">
@@ -38,6 +40,11 @@ export function renderCompose(root) {
       </div>
       <button class="icon-btn" id="compose-back" type="button" aria-label="返回">✕</button>
     </header>
+
+    ${sanction ? `<div class="zone-info bad" id="compose-sanction" style="margin-bottom:12px;align-items:center">
+      <span class="ico">⏸️</span>
+      <span><b>目前無法發言</b>：${esc(sanction.reason)}${sanction.until ? `（至 ${new Date(sanction.until).toLocaleDateString('zh-TW')}）` : ''}。你仍可以瀏覽與查看自己的留言。</span>
+    </div>` : ''}
 
     <div class="picker-map">
       <div class="map-wrap" id="picker-map">
@@ -64,6 +71,7 @@ export function renderCompose(root) {
           <span class="small faint grow" id="place-label"></span>
           <span class="counter" id="counter">0 / 160</span>
         </div>
+        <p class="small" id="mod-hint" style="margin:2px 0 0;color:var(--faint)">送出前會自動檢查個資、廣告與不當文字。<span id="rate-hint">${noteRate.ok ? `本小時還可發布 ${noteRate.remaining} 則` : '已達本小時發布上限'}</span></p>
         <div class="emoji-row" id="emoji-row">
           ${EMOJIS.map((emoji) => `<button type="button" data-emoji="${emoji}" aria-label="插入 ${emoji}">${emoji}</button>`).join('')}
         </div>
@@ -112,7 +120,29 @@ export function renderCompose(root) {
     } else {
       info.className = 'zone-info ok';
       info.innerHTML = `<span class="ico">📍</span><span><b>${esc(placeLabel(picked.x, picked.y))}</b> · 座標 ${picked.x.toFixed(1)}, ${picked.y.toFixed(1)}（示意座標）<br/>此位置可以留言。</span>`;
-      submit.disabled = false;
+      submit.disabled = Boolean(sanction);
+    }
+  };
+
+  const hintEl = root.querySelector('#mod-hint');
+  const paintModeration = () => {
+    if (!hintEl) return;
+    const text = textEl.value.trim();
+    if (text.length < 2) {
+      hintEl.style.color = 'var(--faint)';
+      hintEl.innerHTML = `送出前會自動檢查個資、廣告與不當文字。<span id="rate-hint">${noteRate.ok ? `本小時還可發布 ${noteRate.remaining} 則` : '已達本小時發布上限'}</span>`;
+      return;
+    }
+    const scan = scanText(text);
+    if (scan.decision === 'block') {
+      hintEl.style.color = '#ffb3bf';
+      hintEl.textContent = `⛔ ${scan.summary}：這段內容會被阻擋，請移除後再送出。`;
+    } else if (scan.decision === 'review') {
+      hintEl.style.color = '#ffdc8a';
+      hintEl.textContent = `⚠️ ${scan.summary}：送出後會標記為優先人工審核。`;
+    } else {
+      hintEl.style.color = '#8af0c9';
+      hintEl.textContent = `✅ 內容檢查通過。${noteRate.ok ? `本小時還可發布 ${noteRate.remaining} 則` : ''}`;
     }
   };
 
@@ -127,6 +157,7 @@ export function renderCompose(root) {
 
   textEl.addEventListener('input', () => {
     counter.textContent = `${textEl.value.length} / 160`;
+    paintModeration();
   });
 
   root.querySelector('#emoji-row').addEventListener('click', (e) => {
@@ -159,18 +190,12 @@ export function renderCompose(root) {
 
   root.querySelector('#compose-form').addEventListener('submit', (e) => {
     e.preventDefault();
+    if (sanction) { toast('帳號目前暫停發言，請先提出申訴或聯絡管理員', 'warn'); return; }
     const text = textEl.value.trim();
     if (text.length < 2) { toast('至少寫 2 個字吧', 'warn'); textEl.focus(); return; }
     if (blocked) { toast('這個位置不可留言', 'error'); return; }
-    const lowered = text.toLowerCase();
-    const hitWord = BLOCKED_WORDS.find((word) => lowered.includes(word));
-    if (hitWord) {
-      toast(`內容含有「${hitWord}」，請修改後再送出`, 'error', 3400);
-      textEl.focus();
-      return;
-    }
     const tags = [...quickTags, ...tagsEl.value.split(/[,，\s#]+/)].filter(Boolean);
-    const note = addNote({
+    const result = addNote({
       text,
       x: picked.x,
       y: picked.y,
@@ -179,8 +204,22 @@ export function renderCompose(root) {
       tags,
       anonymous,
     });
-    toast('留言已送出，等待審核 · 任務進度 +1', 'ok', 3000);
-    location.hash = `#/note/${note.id}`;
+
+    if (!result.ok) {
+      if (result.blocked && hintEl) {
+        hintEl.style.color = '#ffb3bf';
+        hintEl.textContent = `⛔ ${result.flags.map(flagLabel).join('、')}`;
+      }
+      toast(result.reason, result.blocked ? 'error' : 'warn', 4200);
+      return;
+    }
+
+    if (result.review) {
+      toast(`留言已送出，因「${result.flags.map((flag) => flag.label).join('、')}」將優先人工審核`, 'warn', 3600);
+    } else {
+      toast('留言已送出，等待審核 · 任務進度 +1', 'ok', 3000);
+    }
+    location.hash = `#/note/${result.note.id}`;
   });
 
   root.querySelector('#compose-back').addEventListener('click', () => {
@@ -190,5 +229,6 @@ export function renderCompose(root) {
 
   blocked = isBlocked(picked.x, picked.y);
   paint();
+  paintModeration();
   setTimeout(() => textEl.focus(), 120);
 }

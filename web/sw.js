@@ -1,5 +1,5 @@
 /* 南大分身 Service Worker：App shell 快取與離線備援。 */
-const VERSION = 'v3.0.0';
+const VERSION = 'v4.0.0';
 const CACHE = `nutn-avatar-${VERSION}`;
 
 const APP_SHELL = [
@@ -8,14 +8,22 @@ const APP_SHELL = [
   './manifest.webmanifest',
   './css/style.css',
   './js/app.js',
+  './js/analytics.js',
   './js/avatar.js',
+  './js/backend/index.js',
+  './js/backend/local.js',
+  './js/backend/firebase.js',
   './js/celebrate.js',
+  './js/config.js',
+  './js/csv.js',
   './js/data.js',
   './js/editor.js',
   './js/haptic.js',
   './js/map.js',
+  './js/moderation.js',
   './js/note-card.js',
   './js/pwa.js',
+  './js/roles.js',
   './js/share-card.js',
   './js/store.js',
   './js/ui.js',
@@ -25,6 +33,7 @@ const APP_SHELL = [
   './js/views/compose.js',
   './js/views/explore.js',
   './js/views/game.js',
+  './js/views/merchant.js',
   './js/views/missions.js',
   './js/views/note.js',
   './js/views/onboarding.js',

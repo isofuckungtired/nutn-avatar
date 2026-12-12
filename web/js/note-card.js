@@ -19,17 +19,21 @@ export function displayAuthor(note) {
 export function noteCardHTML(note, { showPlace = true, distance = null } = {}) {
   const rejected = note.status === 'rejected';
   const pending = note.status === 'pending';
+  const quarantined = note.status === 'quarantined';
   const author = displayAuthor(note);
   const category = categoryOf(note.category);
   const tags = Array.isArray(note.tags) ? note.tags.slice(0, 3) : [];
+  const flagCount = Array.isArray(note.moderation?.flags) ? note.moderation.flags.length : 0;
   const stateBadge = rejected
     ? '<span class="badge danger">未通過</span>'
-    : pending
-      ? '<span class="badge warn">審核中</span>'
-      : '';
-  const stateHint = rejected ? ' · 僅自己可見' : pending ? ' · 僅自己可見' : '';
+    : quarantined
+      ? '<span class="badge warn">已隔離</span>'
+      : pending
+        ? '<span class="badge warn">審核中</span>'
+        : '';
+  const stateHint = rejected || pending || quarantined ? ' · 僅自己可見' : '';
 
-  return `<button class="note-card ${rejected ? 'is-rejected' : ''}" type="button" data-note="${esc(note.id)}">
+  return `<button class="note-card ${rejected ? 'is-rejected' : quarantined ? 'is-quarantined' : ''}" type="button" data-note="${esc(note.id)}">
     <div class="note-head">
       ${avatarHTML(author.avatar, 40)}
       <div class="note-who">
@@ -37,6 +41,7 @@ export function noteCardHTML(note, { showPlace = true, distance = null } = {}) {
           <span class="badge brand">${category.emoji} ${esc(category.label)}</span>
           ${note.anonymous ? '<span class="badge">匿名</span>' : ''}
           ${stateBadge}
+          ${flagCount ? `<span class="badge warn" title="內容安全標記">🛡️ ${flagCount}</span>` : ''}
         </div>
         <div class="note-time">${timeAgo(note.createdAt)}${stateHint}</div>
       </div>
